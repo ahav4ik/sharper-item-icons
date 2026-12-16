@@ -1,91 +1,68 @@
 # Sharper Item Icons
 
-Configurable item-thumbnail resolution for SPT, with separate controls for selected interface icons.
+Adjustable item-thumbnail resolution for SPT 4.1.6.
 
 Author: ahav4ik
 
-Plugin version: 2.1.2
+Version: 3.0.0
 
 Plugin GUID: `local.codex.spt.sharperitemicons`
 
-## Features
+## Install
 
-- Re-render item thumbnails at 1.0x (Off), 1.1x, 1.2x, and every 0.1x step up to 2.0x per axis.
-- Independently upscale four groups of existing interface textures: character stat icons, the bottom navigation bar, hideout map markers, and main-menu hover icons.
-- Optionally apply settings in the current session. Visible item thumbnails refresh through a queue.
-- Separate startup caches by resolution multiplier.
-- Cap texture dimensions and allocation budgets for large images.
+1. Close SPT.
+2. Extract the ZIP into the folder containing `EscapeFromTarkov.exe`. Replace `BepInEx/plugins/Codex.SharperItemIcons.dll` if it already exists.
+3. Start SPT and reach the main menu. Open **F12 → ahav4ik-SharperItemIcons → Inventory**.
+4. Run **Check** once for the current mod set. Choose a resolution and click **Apply now**. Use **Update** when you want to prepare thumbnails on disk.
 
-The item-thumbnail setting increases the resolution used to render the item's 3D model. Interface settings resample existing sprite textures with alpha-aware cubic interpolation. The interface settings can smooth edges, with the available detail determined by the original texture.
+The existing configuration and saved cache can be used after upgrading. Run **Check** once after installing 3.0.0 to replace an older catalog. The plugin targets EFT build 40743 and verifies the client assembly ID before applying its patches.
 
-All resolution settings default to Off. Live application defaults to disabled.
+## Changes from 2.1.2
 
-## Compatibility
+Version 3.0.0 focuses on item thumbnails. The HUD, bottom-bar, hideout-marker and main-menu-hover settings from 2.1.2 have been removed. Apply now and optional catalog preparation replace the previous live-update setting. The plugin GUID and DLL filename stay the same.
 
-The current build targets the SPT 4.1.6 client based on EFT build 40743. It checks the client assembly ID `cc2d80b0-6d5b-4cb1-a581-6d2cc901d4c7` and disables its patches on a different assembly.
+## Check, apply and prepare
 
-The development installation and offline checks use that exact client assembly. Validation on a fresh SPT installation is pending. Other SPT versions and Fika compatibility have not been verified.
+| Control | What it does |
+| --- | --- |
+| **Check** | Read the loaded item templates, presets and saved weapon builds. Verify the model references against the client bundle manifest and save a catalog independent of the resolution. This pass reads metadata and creates zero PNGs. |
+| **Resolution** | Select 1.0x (Off) or 1.1x through 2.0x. F12 shows the selection, the resolution in use and the scale saved on disk. |
+| **Apply now** | Switch to the selected scale immediately. Visible thumbnails refresh first and other thumbnails load as you encounter them. Matching prepared files are reused. The resolution in use is saved for the next launch. |
+| **Update** | Prepare the checked catalog on disk at the selected scale. The resolution in use is set separately with Apply now. |
+| **Update changes** | At the last saved cache scale, reuse valid thumbnails and regenerate new, changed or missing ones. Available with a compatible saved cache. |
+| **Cancel** | Stop the current operation and keep the last completed Check or saved cache. |
 
-## Installation
+Update compares the checked catalog with the loaded templates, presets and registered bundles. If the catalog changed, F12 asks for a new Check and reports how many entries were added, changed or removed. Changing the resolution uses the same Check. While an operation runs, the resolution and catalog controls are locked. Cancel stays available until the operation starts publishing its results.
 
-1. Close the SPT client.
-2. Extract the release ZIP into the SPT game directory containing `EscapeFromTarkov.exe`.
-3. Confirm that `BepInEx/plugins/Codex.SharperItemIcons.dll` exists.
-4. Start the game and open the F12 configuration menu.
-5. Find `ahav4ik-SharperItemIcons` and select your resolution settings.
+The F12 panel reports processed, successful, skipped, failed and remaining entries. Update also shows how many thumbnails were prepared, reused and saved. See `check-report.json` and `update-report.json` under `BepInEx/config/SharperItemIcons` for item names, IDs and reasons. The last complete Check is stored in `checked-catalog.json`.
 
-The plugin needs the BepInEx 5 and Harmony installation supplied with the supported SPT client. The F12 settings window uses SPT's Configuration Manager. Additional dependencies are required only for building from source.
+## Rendering and cache
 
-For an upgrade from an earlier development version, replace the old `Codex.SharperItemIcons.dll`. Use a single copy of the plugin DLL. The existing configuration continues to use the same GUID and file path.
+The catalog covers concrete templates from the game and server mods, including items used in the inventory, trader and flea market views, predefined presets and saved weapon builds. Other equipment combinations use the active scale when gameplay requests their thumbnails. Update omits known service templates without inventory icons. It asks the normal icon provider about other templates, including mod items that supply a sprite independently of their model.
 
-## Settings
+Update prepares a new cache under `BepInEx/cache/SharperItemIcons`. It verifies the staged PNGs and index before publishing the new cache and removing the previous plugin-owned generation. If encoding, disk writes or verification fail, the last saved set stays available. Individual item failures are listed in the report. Applying Off restores the stock resolution and retains the saved set for reuse.
 
-| Section | Setting | Function |
-| --- | --- | --- |
-| Inventory | Icon resolution | Resolution multiplier for item thumbnails. |
-| Inventory | Apply changes without restarting | Enable application in the current session. When disabled, settings take effect on the next launch. |
-| Interface icons | HUD resolution | Weight, health, hydration and energy symbols in the character stats row. |
-| Interface icons | Bottom bar resolution | Navigation symbols in the bottom menu bar. |
-| Interface icons | Hideout markers resolution | Module symbols on the hideout overview map. |
-| Interface icons | Main menu hover resolution | Character, trade, hideout and exit symbols shown on hover. |
+Normal 3D thumbnails render through the game camera. Item views can reuse prepared 2D thumbnails when the supplied sprite matches the saved image source. Packed sprites retain their original padding, orientation and layout. Tactical Services Control Fulton still uses its high-resolution PNG directly. The number of loaded items and the chosen scale affect Update duration.
 
-The configuration file is `BepInEx/config/local.codex.spt.sharperitemicons.cfg`.
+## Uninstall
 
-## Performance
+Close the game and remove `BepInEx/plugins/Codex.SharperItemIcons.dll`. To remove the plugin settings, reports and thumbnail cache, you can also remove the following.
 
-A 2.0x multiplier requests twice the width and height, approximately four times the pixels of the original item thumbnail before allocation caps. Creating and refreshing images consumes CPU/GPU time and memory. The effect depends on the number and size of icons visible. Live refresh is queued, so updating a large inventory can take time.
-
-The plugin limits item thumbnails to 4096 pixels per edge and approximately 8 million pixels per image. Selected interface groups each have a 16-million-pixel texture budget and a 128-texture cap.
-
-## Uninstallation
-
-1. Close the game.
-2. Remove `BepInEx/plugins/Codex.SharperItemIcons.dll`.
-3. Optionally remove `BepInEx/config/local.codex.spt.sharperitemicons.cfg`.
-
-The extra item-cache folders use names starting with `Codex-SharperItemIcons-x` under the game's item cache. They can be removed while the game is closed to reclaim their disk space.
+- `BepInEx/config/local.codex.spt.sharperitemicons.cfg`
+- `BepInEx/config/SharperItemIcons`
+- `BepInEx/cache/SharperItemIcons`
 
 ## Build from source
 
-Use Windows with .NET Framework 4.8 and a local SPT 4.1.6 installation that has already reached the main menu once. The script uses that installation's BepInEx and client assemblies as local references.
-
-From PowerShell in this repository:
+Build using Windows with .NET Framework 4.8 and a local SPT 4.1.6 installation.
 
 ```powershell
 .\build.ps1 -GamePath 'D:\Games\SPT'
 .\package.ps1
 ```
 
-The DLL is written to `artifacts/bin/`. The installable ZIP is written to `artifacts/release/`. Build outputs are ignored by Git.
+The DLL is written to `artifacts/bin/`. The installable ZIP is written to `artifacts/release/`.
 
-Game assemblies, BepInEx assemblies and game textures are obtained from the user's installation at build time or runtime. The repository contains the plugin's C# source and build scripts.
+Offline verification uses the Mono runtime and game assemblies from SPT 4.1.6. Catalog checks have also been exercised in the author's modded installation. Full rendering, cache preparation and installation on a clean SPT copy still need live-client validation before a public release. Fika compatibility has not been verified.
 
-## Support
-
-Report problems through the repository's Issues page. Include the plugin version, SPT version, selected resolution settings, whether live application is enabled, relevant excerpts from `BepInEx/LogOutput.log`, and steps to reproduce the problem. Remove personal information from logs before sharing.
-
-## License and credits
-
-The plugin code is provided under the MIT license. See `LICENSE`.
-
-The plugin was developed with OpenAI Codex assistance. SPT, BepInEx, Harmony and Escape from Tarkov belong to their respective contributors and rights holders and retain their own licenses.
+Development used OpenAI Codex for substantial code generation and release documentation. Created by ahav4ik with OpenAI Codex assistance.

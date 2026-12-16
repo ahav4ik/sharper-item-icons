@@ -1,14 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Diz.Binding;
-using EFT;
 using EFT.InventoryLogic;
+using EFT.UI.DragAndDrop;
 using HarmonyLib;
 using UnityEngine;
 
@@ -16,347 +15,341 @@ namespace Codex.Spt.SharperIcons
 {
     public sealed partial class Plugin
     {
-        private static readonly AsyncLocal<int> LiveRenderScale = new AsyncLocal<int>();
-        private static readonly ConditionalWeakTable<ItemIcon, LiveIconRequest> LiveIconRequests =
-            new ConditionalWeakTable<ItemIcon, LiveIconRequest>();
-        private static readonly LinkedList<LiveIconRequest> LiveRefreshQueue = new LinkedList<LiveIconRequest>();
-        private static readonly FieldInfo IconChangedSubscribers = AccessTools.DeclaredField(typeof(BindableEvent), "_onChange");
+        private static readonly AsyncLocal<int> RenderScale = new AsyncLocal<int>();
+        private static readonly ConditionalWeakTable<ItemIcon, IconRequest> IconRequests =
+            new ConditionalWeakTable<ItemIcon, IconRequest>();
+        private static readonly Queue<IconRequest> RefreshQueue = new Queue<IconRequest>();
+        private static readonly System.Reflection.FieldInfo IconChangedSubscribers =
+            AccessTools.DeclaredField(typeof(BindableEvent), "_onChange");
 
-        private static WeakReference<ItemIconCreator> liveCreator;
-        private static LiveIconRequest liveRenderingRequest;
-        private static Task<Sprite> liveRenderingTask;
-        private static int liveRenderingScale;
-        private static int pendingStartupRequests;
-        private static int liveRevision;
-        private static bool liveCacheBypass;
-        private static bool liveScanPending;
-        private static bool loggedLiveFailure;
+        private static WeakReference<ItemIconCreator> currentCreator;
+        private static IconRequest refreshTarget;
+        private static bool refreshTargetReused;
+        private static int refreshRevision;
+        private static bool scanPending;
+        private static IconRequest renderingRequest;
+        private static Sprite priorLiveSprite;
 
-        private sealed class LiveIconRequest
+        private sealed class IconRequest
         {
             internal readonly ItemIconCreator Creator;
             internal readonly ItemIcon Icon;
-            internal readonly WeakReference<Item> Item;
-            internal readonly IntVec2 OriginalSize;
-            internal int AppliedScale;
-            internal int FailedRevision = -1;
+            internal readonly WeakReference<Item> Item = new WeakReference<Item>(null);
+            internal Task Pending;
+            internal IntVec2 Size;
+            internal int? FactoryScaleFactor;
+            internal int Revision;
             internal bool Queued;
 
-            internal LiveIconRequest(ItemIconCreator creator, ItemIcon icon, Item item, IntVec2 originalSize)
+            internal IconRequest(ItemIconCreator creator, ItemIcon icon)
             {
                 Creator = creator;
                 Icon = icon;
-                Item = new WeakReference<Item>(item);
-                OriginalSize = originalSize;
             }
         }
 
         private static void InstallLivePatches(Harmony harmony)
         {
+            var creator = typeof(IconCreatorBase<Item, ItemIcon>);
             var getIcon = AccessTools.DeclaredMethod(typeof(ItemIconCreator), "GetItemIcon",
                 new[] { typeof(Item), typeof(IntVec2).MakeByRefType(), typeof(bool) });
-            if (getIcon == null)
-            {
-                throw new MissingMethodException("ItemIconCreator.GetItemIcon");
-            }
+            harmony.Patch(getIcon, postfix: PatchMethod("TrackReturnedIcon"), transpiler: PatchMethod("UseRefreshLookup"));
+            harmony.Patch(AccessTools.DeclaredMethod(creator, "FillIconWithNewSpriteAsync"),
+                prefix: PatchMethod("BeginRender"), postfix: PatchMethod("TrackRender"), finalizer: PatchMethod("EndRender"));
+            harmony.Patch(AccessTools.DeclaredMethod(creator, "LoadFromUserCacheAsync"), postfix: PatchMethod("TrackCacheLoad"));
+            harmony.Patch(AccessTools.DeclaredMethod(typeof(ItemViewFactory), "LoadItemIcon"),
+                postfix: PatchMethod("TrackFactoryIcon"), transpiler: PatchMethod("MarkFactoryFallback"));
+        }
 
-            if (IconChangedSubscribers == null)
+        private static IEnumerable<CodeInstruction> UseRefreshLookup(IEnumerable<CodeInstruction> instructions)
+        {
+            var code = instructions.ToList();
+            var iconConstructor = AccessTools.DeclaredConstructor(typeof(ItemIcon), new[] { typeof(int) });
+            var create = code.Single(instruction => instruction.opcode == OpCodes.Newobj &&
+                Equals(instruction.operand, iconConstructor));
+            create.opcode = OpCodes.Call;
+            create.operand = AccessTools.DeclaredMethod(typeof(Plugin), "CreateOrReuseIcon");
+            var cacheType = typeof(IconCreatorBase<Item, ItemIcon>);
+            var memoryLookup = AccessTools.DeclaredMethod(cacheType, "TryGetCachedIcon");
+            var memory = code.Single(instruction => instruction.Calls(memoryLookup));
+            memory.opcode = OpCodes.Call;
+            memory.operand = AccessTools.DeclaredMethod(typeof(Plugin), "TryGetMemoryIcon");
+
+            // The transMOGGED renderer reads the memory cache only.
+            var diskLookup = AccessTools.DeclaredMethod(cacheType, "TryGetIconPath");
+            var disk = code.SingleOrDefault(instruction => instruction.Calls(diskLookup));
+            if (disk != null)
             {
-                PluginLog.LogWarning("Missing inventory icon subscriber field. Live apply will refresh all tracked thumbnails.");
+                InsertBefore(code, disk, new CodeInstruction(OpCodes.Ldarg_1), new CodeInstruction(OpCodes.Ldarg_2));
+                disk.opcode = OpCodes.Call;
+                disk.operand = AccessTools.DeclaredMethod(typeof(Plugin), "TryGetDiskIcon");
             }
-            harmony.Patch(getIcon, prefix: PatchMethod("GetLiveItemIcon"), postfix: PatchMethod("TrackReturnedIcon"),
-                transpiler: PatchMethod("TrackStartupRequests"));
+            return code;
+        }
+
+        private static bool TryGetMemoryIcon(IconCreatorBase<Item, ItemIcon> creator, int hash, out ItemIcon icon)
+        {
+            if (activeCatalogProbe != null || IsRefreshTarget(creator, hash))
+            {
+                icon = null;
+                return false;
+            }
+            return creator.TryGetCachedIcon(hash, out icon);
+        }
+
+        private static bool IsRefreshTarget(IconCreatorBase<Item, ItemIcon> creator, int hash)
+        {
+            return refreshTarget != null && refreshTarget.Creator == creator && refreshTarget.Icon.Hash == hash;
+        }
+
+        private static bool TryGetDiskIcon(IconCreatorBase<Item, ItemIcon> creator, int hash, out string path,
+            Item item, ref IntVec2 size)
+        {
+            path = null;
+            if (activeCatalogProbe != null)
+            {
+                return false;
+            }
+            return TryGetCatalogImage(item, hash, size, out path) ||
+                (scale == StockScale && creator.TryGetIconPath(hash, out path));
+        }
+
+        private static ItemIcon CreateOrReuseIcon(int hash)
+        {
+            if (refreshTarget != null && !refreshTargetReused && refreshTarget.Icon.Hash == hash)
+            {
+                refreshTargetReused = true;
+                return refreshTarget.Icon;
+            }
+            return new ItemIcon(hash);
+        }
+
+        private static bool BeginRender(object __instance, object icon, object item, IntVec2 size, ref bool saveToFile,
+            ref Task __result, out int __state)
+        {
+            __state = RenderScale.Value;
+            var creator = __instance as ItemIconCreator;
+            if (creator == null)
+            {
+                return true;
+            }
+            return BeginItemRender(creator, (ItemIcon)icon, (Item)item, size, ref saveToFile, ref __result);
+        }
+
+        private static bool BeginItemRender(ItemIconCreator creator, ItemIcon icon, Item item, IntVec2 size,
+            ref bool saveToFile, ref Task result)
+        {
+            if (TryStartCatalogRender(creator, icon, item, size, ref result))
+            {
+                return false;
+            }
+            RenderScale.Value = scale;
+            saveToFile = saveToFile && scale == StockScale;
+            return true;
+        }
+
+        private static void EndRender(int __state)
+        {
+            RenderScale.Value = __state;
         }
 
         private static int GetEffectiveRenderScale(object creator)
         {
-            if (!(creator is ItemIconCreator))
-            {
-                return StockScale;
-            }
-            int requested = LiveRenderScale.Value;
-            return requested != 0 ? requested : UsesPluginCache(creator) ? startupScale : StockScale;
+            return creator is ItemIconCreator ? SelectedRenderScale() : StockScale;
         }
 
-        private static IEnumerable<CodeInstruction> TrackStartupRequests(IEnumerable<CodeInstruction> instructions)
+        private static IconRequest GetRequest(ItemIconCreator creator, ItemIcon icon)
         {
-            var code = instructions.ToList();
-            var load = FindIconCall(code, "LoadFromUserCacheAsync");
-            load.opcode = OpCodes.Call;
-            load.operand = AccessTools.DeclaredMethod(typeof(Plugin), "StartTrackedCacheLoad");
-            var render = FindIconCall(code, "FillIconWithNewSpriteAsync");
-            render.opcode = OpCodes.Call;
-            render.operand = AccessTools.DeclaredMethod(typeof(Plugin), "StartTrackedRender");
-            return code;
+            var request = IconRequests.GetValue(icon, key => new IconRequest(creator, key));
+            ItemIconCreator previousCreator;
+            if (currentCreator == null || !currentCreator.TryGetTarget(out previousCreator) || previousCreator != creator)
+            {
+                currentCreator = new WeakReference<ItemIconCreator>(creator);
+            }
+            return request;
         }
 
-        private static bool GetLiveItemIcon(ItemIconCreator __instance, Item item,
-            bool forcedGeneration, ref ItemIcon __result)
+        private static void TrackRender(object __instance, object icon, object item, IntVec2 size, Task __result)
         {
-            if (!liveCacheBypass)
+            var creator = __instance as ItemIconCreator;
+            if (creator != null)
             {
-                return true;
+                TrackRenderResult(creator, (ItemIcon)icon, (Item)item, size, __result);
             }
+        }
 
-            int hash = IconsHash.GetItemHash(item);
-#pragma warning disable 618 // The original lookup checks this field on the installed build.
-            bool inRaid = InGameStatus.InRaid;
-#pragma warning restore 618
-            ItemIcon icon;
-            if (!forcedGeneration && __instance.TryGetCachedIcon(hash, out icon) && (inRaid || !icon.IsGeneratedInRaid))
+        private static void TrackCamoRender(ItemIconCreator __0, ItemIcon icon, Item item, IntVec2 size, Task __result)
+        {
+            TrackRenderResult(__0, icon, item, size, __result);
+        }
+
+        private static void TrackRenderResult(ItemIconCreator creator, ItemIcon icon, Item item, IntVec2 size, Task task)
+        {
+            if (activeCatalogProbe != null && ReferenceEquals(activeCatalogProbe.Item, item))
             {
-                __result = icon;
-                return false;
+                return;
             }
+            var request = GetRequest(creator, icon);
+            request.Item.SetTarget(item);
+            request.Size = size;
+            request.Pending = task;
+            request.Revision = refreshRevision;
+        }
 
-            icon = new ItemIcon(hash) { IsGeneratedInRaid = inRaid };
-            __instance._memoryCacheIndex[hash] = icon;
-            __result = icon;
-            return false;
+        private static void TrackCacheLoad(object __instance, object icon, string iconPath, Task __result)
+        {
+            var creator = __instance as ItemIconCreator;
+            if (creator != null)
+            {
+                var request = GetRequest(creator, (ItemIcon)icon);
+                request.Pending = __result;
+                request.Revision = refreshRevision;
+                TrackCatalogRead(iconPath, __result);
+            }
         }
 
         private static void TrackReturnedIcon(ItemIconCreator __instance, Item item, ref IntVec2 size, ItemIcon __result)
         {
-            if (__result == null || item == null)
+            if (item != null && __result != null && (activeCatalogProbe == null || !ReferenceEquals(activeCatalogProbe.Item, item)))
+            {
+                var request = GetRequest(__instance, __result);
+                request.Item.SetTarget(item);
+                request.Size = size;
+                QueueRefresh(request);
+            }
+        }
+
+        private static void TrackFactoryIcon(Item item, int scaleFactor, ItemIcon __result)
+        {
+            if (item == null || __result == null ||
+                (activeCatalogProbe != null && ReferenceEquals(activeCatalogProbe.Item, item)))
             {
                 return;
             }
-
-            ItemIconCreator previousCreator;
-            if (liveCreator == null || !liveCreator.TryGetTarget(out previousCreator) || previousCreator != __instance)
-            {
-                liveCreator = new WeakReference<ItemIconCreator>(__instance);
-            }
-
-            LiveIconRequest request;
-            if (LiveIconRequests.TryGetValue(__result, out request))
+            IconRequest request;
+            if (IconRequests.TryGetValue(__result, out request))
             {
                 request.Item.SetTarget(item);
+                request.FactoryScaleFactor = scaleFactor;
+                QueueRefresh(request);
             }
             else
             {
-                request = new LiveIconRequest(__instance, __result, item, size);
-                request.AppliedScale = liveCacheBypass ? 0 : startupScale;
-                LiveIconRequests.Add(__result, request);
+                TrackExternalIcon(item, scaleFactor, __result);
             }
-            QueueLiveIcon(request, true);
         }
 
-        private static Task StartTrackedCacheLoad(IconCreatorBase<Item, ItemIcon> creator, ItemIcon icon,
-            string path, IntVec2 size)
+        private static void ScheduleRefresh()
         {
-            return TrackStartupRequest(() => creator.LoadFromUserCacheAsync(icon, path, size));
+            refreshRevision++;
+            scanPending = true;
         }
 
-        private static Task StartTrackedRender(IconCreatorBase<Item, ItemIcon> creator, ItemIcon icon, Item item,
-            IntVec2 size, bool requireZeroMip, bool saveToFile)
+        private static void QueueRefresh(IconRequest request)
         {
-            return TrackStartupRequest(() => creator.FillIconWithNewSpriteAsync(icon, item, size, requireZeroMip, saveToFile));
-        }
-
-        private static async Task TrackStartupRequest(Func<Task> start)
-        {
-            Interlocked.Increment(ref pendingStartupRequests);
-            int previousScale = LiveRenderScale.Value;
-            LiveRenderScale.Value = startupScale;
-            try
+            if (!request.Queued && request.Revision != refreshRevision)
             {
-                await start();
-            }
-            finally
-            {
-                LiveRenderScale.Value = previousScale;
-                Interlocked.Decrement(ref pendingStartupRequests);
+                request.Queued = true;
+                RefreshQueue.Enqueue(request);
             }
         }
 
-        private static void ScheduleLiveRefresh()
+        private static void ScanVisibleIcons()
         {
-            // Native requests already in flight keep their startup scale. Later requests use memory only.
-            liveCacheBypass = true;
-            liveRevision++;
-            liveScanPending = true;
-        }
-
-        private static void QueueVisibleIcons()
-        {
-            liveScanPending = false;
+            scanPending = false;
             ItemIconCreator creator;
-            if (liveCreator == null || !liveCreator.TryGetTarget(out creator))
+            if (currentCreator == null || !currentCreator.TryGetTarget(out creator))
             {
                 return;
             }
 
             foreach (var icon in creator._memoryCacheIndex.Values)
             {
-                LiveIconRequest request;
-                if (LiveIconRequests.TryGetValue(icon, out request) &&
+                IconRequest request;
+                if (IconRequests.TryGetValue(icon, out request) &&
                     (IconChangedSubscribers == null || IconChangedSubscribers.GetValue(icon.Changed) != null))
                 {
-                    QueueLiveIcon(request, false);
+                    QueueRefresh(request);
                 }
             }
-        }
-
-        private static void QueueLiveIcon(LiveIconRequest request, bool priority)
-        {
-            if (!liveCacheBypass || request.Queued || request == liveRenderingRequest || request.FailedRevision == liveRevision ||
-                (request.AppliedScale == scale && request.Icon.Sprite != null))
-            {
-                return;
-            }
-
-            var existing = request.Icon.Sprite;
-            if (existing != null && !IsManagedThumbnail(existing))
-            {
-                return;
-            }
-
-            request.Queued = true;
-            if (priority)
-            {
-                LiveRefreshQueue.AddFirst(request);
-            }
-            else
-            {
-                LiveRefreshQueue.AddLast(request);
-            }
-        }
-
-        private static bool IsManagedThumbnail(Sprite sprite)
-        {
-            return sprite != null && IsManagedItemThumbnailTexture(sprite.texture);
-        }
-
-        private static bool IsCurrentIcon(LiveIconRequest request)
-        {
-            ItemIcon current;
-            return request.Creator.TryGetCachedIcon(request.Icon.Hash, out current) && current == request.Icon;
         }
 
         private static void PumpLiveRefresh()
         {
-            if (liveRenderingTask != null)
+            if (renderingRequest != null)
             {
-                if (!liveRenderingTask.IsCompleted)
+                if (!renderingRequest.Pending.IsCompleted)
                 {
                     return;
                 }
-                CompleteLiveIcon();
+                var sprite = renderingRequest.Icon.Sprite;
+                if (!ReferenceEquals(sprite, priorLiveSprite) && OwnsRenderedTexture(priorLiveSprite))
+                {
+                    UnityEngine.Object.Destroy(priorLiveSprite.texture);
+                    UnityEngine.Object.Destroy(priorLiveSprite);
+                }
+                renderingRequest = null;
+                priorLiveSprite = null;
             }
 
-            if (Volatile.Read(ref pendingStartupRequests) != 0)
+            if (scanPending)
             {
-                return;
+                ScanVisibleIcons();
+                ScheduleExternalIconRefresh();
             }
-            if (liveScanPending)
-            {
-                QueueVisibleIcons();
-            }
+            PumpExternalIconRefresh();
 
-            while (LiveRefreshQueue.Count != 0)
+            int candidates = RefreshQueue.Count;
+            while (candidates-- > 0)
             {
-                var request = LiveRefreshQueue.First.Value;
-                LiveRefreshQueue.RemoveFirst();
+                var request = RefreshQueue.Dequeue();
                 request.Queued = false;
+                ItemIcon cached;
                 Item item;
-                if (!IsCurrentIcon(request) || !request.Item.TryGetTarget(out item) ||
-                    (request.AppliedScale == scale && request.Icon.Sprite != null) ||
-                    (request.Icon.Sprite != null && !IsManagedThumbnail(request.Icon.Sprite)))
+                if (request.Revision == refreshRevision || !request.Item.TryGetTarget(out item) ||
+                    !request.Creator._memoryCacheIndex.TryGetValue(request.Icon.Hash, out cached) || cached != request.Icon)
                 {
                     continue;
                 }
+                if (request.Pending != null && !request.Pending.IsCompleted)
+                {
+                    QueueRefresh(request);
+                    continue;
+                }
 
-                int previousScale = LiveRenderScale.Value;
-                LiveRenderScale.Value = scale;
+                var previousTask = request.Pending;
+                var previousSprite = request.Icon.Sprite;
+                request.Revision = refreshRevision;
                 try
                 {
-                    if (IconsHash.GetItemHash(item) != request.Icon.Hash)
+                    refreshTarget = request;
+                    if (request.FactoryScaleFactor.HasValue)
                     {
-                        continue;
+                        ItemViewFactory.LoadItemIcon(item, request.FactoryScaleFactor.Value, false);
                     }
-                    liveRenderingTask = request.Creator.GetItemSpriteAsync(item, request.OriginalSize);
-                    liveRenderingRequest = request;
-                    liveRenderingScale = scale;
-                    return;
+                    else
+                    {
+                        var size = request.Size;
+                        request.Creator.GetItemIcon(item, ref size, false);
+                    }
+                    if (request.Pending != previousTask)
+                    {
+                        renderingRequest = request;
+                        priorLiveSprite = previousSprite;
+                        return;
+                    }
                 }
                 catch (Exception error)
                 {
-                    request.FailedRevision = liveRevision;
-                    LogLiveFailure(error);
+                    PluginLog.LogWarning("Could not refresh thumbnail " + request.Icon.Hash + ": " + error.Message);
                 }
                 finally
                 {
-                    LiveRenderScale.Value = previousScale;
+                    refreshTarget = null;
+                    refreshTargetReused = false;
                 }
             }
-        }
 
-        private static void CompleteLiveIcon()
-        {
-            var task = liveRenderingTask;
-            var request = liveRenderingRequest;
-            liveRenderingTask = null;
-            liveRenderingRequest = null;
-
-            try
-            {
-                var sprite = task.GetAwaiter().GetResult();
-                if (!IsCurrentIcon(request) || liveRenderingScale != scale)
-                {
-                    ReleaseLiveSprite(sprite);
-                    if (IsCurrentIcon(request))
-                    {
-                        QueueLiveIcon(request, true);
-                    }
-                    return;
-                }
-
-                if (sprite == null)
-                {
-                    request.FailedRevision = liveRevision;
-                    return;
-                }
-
-                var previousSprite = request.Icon.Sprite;
-                request.AppliedScale = liveRenderingScale;
-                sprite.texture.filterMode = FilterMode.Trilinear;
-                request.Icon.Sprite = sprite;
-                try
-                {
-                    request.Icon.Changed.Invoke();
-                }
-                finally
-                {
-                    if (previousSprite != sprite)
-                    {
-                        ReleaseLiveSprite(previousSprite);
-                    }
-                }
-            }
-            catch (Exception error)
-            {
-                request.FailedRevision = liveRevision;
-                LogLiveFailure(error);
-            }
-        }
-
-        private static void ReleaseLiveSprite(Sprite sprite)
-        {
-            if (IsManagedThumbnail(sprite))
-            {
-                UnityEngine.Object.Destroy(sprite.texture);
-                UnityEngine.Object.Destroy(sprite);
-            }
-        }
-
-        private static void LogLiveFailure(Exception error)
-        {
-            if (!loggedLiveFailure)
-            {
-                loggedLiveFailure = true;
-                PluginLog.LogWarning("An inventory thumbnail could not be refreshed: " + error);
-            }
         }
     }
 }

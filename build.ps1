@@ -15,16 +15,17 @@ if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) {
 }
 
 $assemblies = @('BepInEx.dll', '0Harmony.dll' | ForEach-Object { Join-Path $core $_ })
-$assemblies += @('UnityEngine.dll', 'UnityEngine.CoreModule.dll', 'UnityEngine.UI.dll', 'UnityEngine.UIModule.dll',
+$assemblies += @('UnityEngine.dll', 'UnityEngine.CoreModule.dll', 'UnityEngine.IMGUIModule.dll', 'UnityEngine.TextRenderingModule.dll',
+    'UnityEngine.ImageConversionModule.dll', 'Newtonsoft.Json.dll', 'Comfort.dll',
     'netstandard.dll', 'Assembly-CSharp.dll', 'ItemTemplate.Types.dll', 'ItemComponent.Types.dll', 'Sirenix.Serialization.dll' |
     ForEach-Object { Join-Path $managed $_ })
 foreach ($assembly in $assemblies) {
     if (!(Test-Path -LiteralPath $assembly -PathType Leaf)) { throw "Missing build reference: $assembly" }
 }
 
-$sources = @('SharperItemIcons.cs', 'SharperItemIcons.Live.cs', 'SharperItemIcons.Interface.cs',
-    'SharperItemIcons.Upscaling.cs', 'SharperItemIcons.Navigation.cs', 'SharperItemIcons.Hideout.cs',
-    'SharperItemIcons.MainMenu.cs' | ForEach-Object { Join-Path $PSScriptRoot ('src\' + $_) })
+$sources = @('SharperItemIcons.cs', 'SharperItemIcons.Live.cs', 'SharperItemIcons.Compatibility.cs',
+    'SharperItemIcons.Catalog.cs', 'SharperItemIcons.CatalogStore.cs', 'SharperItemIcons.StaticIcons.cs' |
+    ForEach-Object { Join-Path $PSScriptRoot ('src\' + $_) })
 $outputDirectory = Join-Path $PSScriptRoot 'artifacts\bin'
 $null = New-Item -ItemType Directory -Path $outputDirectory -Force
 $output = Join-Path $outputDirectory 'Codex.SharperItemIcons.dll'
@@ -34,7 +35,8 @@ $staged = Join-Path $stagingDirectory 'Codex.SharperItemIcons.dll'
 
 try {
     $references = @($assemblies | ForEach-Object { '/reference:' + $_ })
-    & $compiler /nologo /target:library /optimize+ /warnaserror+ ('/out:' + $staged) $references $sources
+    # The shipped Newtonsoft.Json targets netstandard 2.0 and Unity supplies its 2.1 facade.
+    & $compiler /nologo /target:library /optimize+ /warnaserror+ /nowarn:1701 ('/out:' + $staged) $references $sources
     if ($LASTEXITCODE -ne 0) { throw "Compilation failed with exit code $LASTEXITCODE." }
     [IO.File]::Copy($staged, $output, $true)
 } finally {

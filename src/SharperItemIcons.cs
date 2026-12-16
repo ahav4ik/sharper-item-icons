@@ -12,12 +12,15 @@ using EFT.InventoryLogic;
 using HarmonyLib;
 using UnityEngine;
 
-[assembly: AssemblyVersion("2.1.2.0")]
+[assembly: AssemblyVersion("3.0.0.0")]
 
 namespace Codex.Spt.SharperIcons
 {
-    [BepInPlugin(Id, "ahav4ik-SharperItemIcons", "2.1.2")]
+    [BepInPlugin(Id, "ahav4ik-SharperItemIcons", "3.0.0")]
     [BepInProcess("EscapeFromTarkov.exe")]
+    [BepInDependency(CamoPluginId, BepInDependency.DependencyFlags.SoftDependency)]
+    [BepInDependency(TransmogPluginId, BepInDependency.DependencyFlags.SoftDependency)]
+    [BepInDependency(FultonPluginId, BepInDependency.DependencyFlags.SoftDependency)]
     public sealed partial class Plugin : BaseUnityPlugin
     {
         public const string Id = "local.codex.spt.sharperitemicons";
@@ -32,16 +35,11 @@ namespace Codex.Spt.SharperIcons
         private static readonly string[] ScaleOptions = Enumerable.Range(StockScale, MaximumScale - StockScale + 1)
             .Select(tenths => tenths == StockScale ? "1.0 (Off)" : (tenths / 10m).ToString("0.0", CultureInfo.InvariantCulture))
             .ToArray();
-        private static readonly ConditionalWeakTable<Texture2D, object> ItemThumbnailTextures = new ConditionalWeakTable<Texture2D, object>();
-
-        private static int scale = 20;
-        private static int startupScale = 20;
+        private static int scale = StockScale;
         private static int maximumTextureSize = MaximumIconEdge;
         private static BepInEx.Logging.ManualLogSource PluginLog;
 
         private ConfigEntry<string> resolution;
-        private ConfigEntry<bool> liveApply;
-        private volatile bool settingsPending;
         private bool patchesReady;
 
         private sealed class ScaleOptionList : AcceptableValueList<string>
@@ -50,6 +48,7 @@ namespace Codex.Spt.SharperIcons
 
             public override object Clamp(object value)
             {
+                if (CatalogBusy && lockedSelection != null) { return lockedSelection; }
                 return NormalizeScaleOption(value as string);
             }
         }
@@ -58,35 +57,29 @@ namespace Codex.Spt.SharperIcons
         {
             PluginLog = Logger;
             resolution = Config.Bind("Inventory", "Icon resolution", ScaleOptions[0],
-                new ConfigDescription("Resolution per axis for item thumbnails. " +
-                    "Each startup multiplier has its own item cache. Large textures are capped to limit VRAM use.",
-                    new ScaleOptionList()));
-            liveApply = Config.Bind("Inventory", "Apply changes without restarting", false,
-                "On: apply item and interface icon changes in the current session. Off: save them for the next launch.");
-            ConfigureInterfaceIconOptions();
+                new ConfigDescription("Item thumbnails for the inventory, traders and flea market.",
+                    new ScaleOptionList(), new ConfigurationManagerAttributes
+                    {
+                        CustomDrawer = entry => DrawCatalogControls((ConfigEntry<string>)entry)
+                    }));
 
-            startupScale = ReadConfiguredScale();
-            scale = startupScale;
             maximumTextureSize = Math.Max(1, SystemInfo.maxTextureSize);
             var harmony = new Harmony(Id);
             try
             {
+                ReadCatalogState(ReadConfiguredScale(resolution));
                 InstallPatches(harmony);
-                ApplyInterfaceIconOptions();
-                Config.SettingChanged += OnSettingChanged;
+                InstallOptionalPatches(harmony);
                 patchesReady = true;
-                Logger.LogInfo("Resolution x" + ScaleLabel(scale) + "; live apply " + (liveApply.Value ? "on" : "off") + ".");
+                catalogAvailable = true;
+                Logger.LogInfo("Active item thumbnail resolution x" + ScaleLabel(scale) + ".");
             }
             catch (Exception error)
             {
                 harmony.UnpatchSelf();
+                checkStatus = "Unavailable. See the BepInEx log.";
                 Logger.LogError("Sharper item icons were disabled because the game patches could not be installed: " + error);
             }
-        }
-
-        private void OnSettingChanged(object sender, SettingChangedEventArgs args)
-        {
-            settingsPending = true;
         }
 
         private void Update()
@@ -96,35 +89,14 @@ namespace Codex.Spt.SharperIcons
                 return;
             }
 
-            if (settingsPending)
+            PumpCatalog();
+            if (!CatalogRendererBusy)
             {
-                settingsPending = false;
-                if (liveApply.Value)
-                {
-                    ApplySettings();
-                }
-            }
-            PumpLiveRefresh();
-        }
-
-        private void ApplySettings()
-        {
-            ApplyInterfaceIconOptions();
-            int requestedScale = ReadConfiguredScale();
-            if (requestedScale != scale)
-            {
-                scale = requestedScale;
-                ScheduleLiveRefresh();
-                Logger.LogInfo("Applied resolution x" + ScaleLabel(scale) + " in the current session.");
+                PumpLiveRefresh();
             }
         }
 
-        private int ReadConfiguredScale()
-        {
-            return ConfiguredScale(resolution);
-        }
-
-        private static int ConfiguredScale(ConfigEntry<string> entry)
+        private static int ReadConfiguredScale(ConfigEntry<string> entry)
         {
             return StockScale + Math.Max(0, Array.IndexOf(ScaleOptions, entry.Value));
         }
@@ -160,11 +132,6 @@ namespace Codex.Spt.SharperIcons
             return (scaleTenths / 10m).ToString("0.#", CultureInfo.InvariantCulture);
         }
 
-        private static string FolderName(int scaleTenths)
-        {
-            return CacheNamespacePrefix + ScaleLabel(scaleTenths);
-        }
-
         internal static void InstallPatches(Harmony harmony)
         {
             if (typeof(ItemIconCreator).Module.ModuleVersionId != new Guid(TargetAssemblyId))
@@ -188,9 +155,10 @@ namespace Codex.Spt.SharperIcons
             harmony.Patch(capture, transpiler: PatchMethod("ScaleCapture"));
             harmony.Patch(moveNext, transpiler: PatchMethod("ScaleCachedSprite"));
             harmony.Patch(render, transpiler: PatchMethod("LimitRenderTargets"));
-            harmony.Patch(constructor, postfix: PatchMethod("RedirectCache"));
+            harmony.Patch(constructor, postfix: PatchMethod("RememberGameCachePath"));
             InstallLivePatches(harmony);
-            InstallInterfaceIconPatches(harmony);
+            InstallItemSpritePatches(harmony);
+            InstallCatalogRendererPatches(harmony);
         }
 
         private static HarmonyMethod PatchMethod(string name)
@@ -198,21 +166,9 @@ namespace Codex.Spt.SharperIcons
             return new HarmonyMethod(AccessTools.DeclaredMethod(typeof(Plugin), name));
         }
 
-        private static void RedirectCache(ItemIconCreator __instance)
+        private static void RememberGameCachePath(ItemIconCreator __instance)
         {
-            if (startupScale <= StockScale)
-            {
-                return;
-            }
-            __instance._cachePath = Path.Combine(__instance._cachePath, FolderName(startupScale));
-            __instance._indexPath = Path.Combine(__instance._cachePath, "index.json");
-        }
-
-        private static bool UsesPluginCache(object creator)
-        {
-            var itemCreator = creator as ItemIconCreator;
-            return itemCreator != null && startupScale > StockScale &&
-                Path.GetFileName(itemCreator._cachePath) == FolderName(startupScale);
+            originalGameCache = __instance._cachePath;
         }
 
         private static IntVec2 GetRenderSize(ref IntVec2 size, object creator)
@@ -265,31 +221,37 @@ namespace Codex.Spt.SharperIcons
 
         private static Sprite CreateRenderedSprite(Texture2D texture, object creator, IntVec2 originalSize)
         {
-            return CreateSpriteAtScale(texture, originalSize, GetEffectiveRenderScale(creator), creator is ItemIconCreator);
-        }
-
-        private static Sprite CreateCachedSprite(Texture2D texture, object creator, IntVec2 originalSize)
-        {
-            return CreateSpriteAtScale(texture, originalSize, UsesPluginCache(creator) ? startupScale : StockScale,
-                creator is ItemIconCreator);
-        }
-
-        private static Sprite CreateSpriteAtScale(Texture2D texture, IntVec2 originalSize, int scaleTenths, bool itemThumbnail)
-        {
-            if (itemThumbnail)
+            var sprite = CreateSpriteAtScale(texture, originalSize, GetEffectiveRenderScale(creator), creator is ItemIconCreator);
+            var probe = RenderingCatalogProbe.Value;
+            if (probe != null && creator is ItemIconCreator && sprite != null)
             {
-                ItemThumbnailTextures.GetOrCreateValue(texture);
+                probe.OwnedSprites.Add(sprite);
             }
+            return sprite;
+        }
+
+        private static Sprite CreateCachedSprite(Texture2D texture, object creator, IntVec2 originalSize, string path)
+        {
+            int cachedScale = StockScale;
+            int catalogScale;
+            if (creator is ItemIconCreator && TryGetCatalogScale(path, out catalogScale))
+            {
+                cachedScale = catalogScale;
+            }
+            return CreateSpriteAtScale(texture, originalSize, cachedScale, creator is ItemIconCreator);
+        }
+
+        private static Sprite CreateSpriteAtScale(Texture2D texture, IntVec2 originalSize, int scaleTenths, bool itemIcon)
+        {
             int spriteScale = scaleTenths > StockScale
                 ? GetSpriteScale(texture.width, texture.height, originalSize, scaleTenths) : StockScale;
             var spriteArea = new Rect(0f, 0f, texture.width, texture.height);
-            return Sprite.Create(texture, spriteArea, Vector2.zero, NativePixelsPerUnit * (spriteScale / 10f));
-        }
-
-        private static bool IsManagedItemThumbnailTexture(Texture2D texture)
-        {
-            object marker;
-            return !ReferenceEquals(texture, null) && ItemThumbnailTextures.TryGetValue(texture, out marker);
+            var sprite = Sprite.Create(texture, spriteArea, Vector2.zero, NativePixelsPerUnit * (spriteScale / 10f));
+            if (itemIcon)
+            {
+                MarkScaledSprite(sprite, true);
+            }
+            return sprite;
         }
 
         internal static int GetOversampling(IntVec2 size, int textureLimit)
@@ -324,8 +286,13 @@ namespace Codex.Spt.SharperIcons
         private static IEnumerable<CodeInstruction> ScaleCapture(IEnumerable<CodeInstruction> instructions, ILGenerator generator)
         {
             var code = instructions.ToList();
-            var renderCall = FindIconCall(code, "method_3");
-            var spriteCall = FindIconCall(code, "CreateSprite");
+            ScaleCaptureCalls(code, generator, FindIconCall(code, "method_3"), FindIconCall(code, "CreateSprite"));
+            return code;
+        }
+
+        private static void ScaleCaptureCalls(List<CodeInstruction> code, ILGenerator generator,
+            CodeInstruction renderCall, CodeInstruction spriteCall)
+        {
             var renderSize = generator.DeclareLocal(typeof(IntVec2));
 
             // The original size stays available to recover the effective scale after rendering.
@@ -336,7 +303,6 @@ namespace Codex.Spt.SharperIcons
             InsertBefore(code, spriteCall, new CodeInstruction(OpCodes.Ldarg_0),
                 new CodeInstruction(OpCodes.Ldarg_2), new CodeInstruction(OpCodes.Ldobj, typeof(IntVec2)));
             spriteCall.operand = AccessTools.DeclaredMethod(typeof(Plugin), "CreateRenderedSprite");
-            return code;
         }
 
         private static IEnumerable<CodeInstruction> ScaleCachedSprite(IEnumerable<CodeInstruction> instructions, MethodBase original)
@@ -346,12 +312,18 @@ namespace Codex.Spt.SharperIcons
             var stateMachine = original.DeclaringType;
             InsertBefore(code, spriteCall,
                 new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldfld, AccessTools.DeclaredField(stateMachine, "IconCreatorBase")),
-                new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldfld, AccessTools.DeclaredField(stateMachine, "size")));
+                new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldfld, AccessTools.DeclaredField(stateMachine, "size")),
+                new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldfld, AccessTools.DeclaredField(stateMachine, "iconPath")));
             spriteCall.operand = AccessTools.DeclaredMethod(typeof(Plugin), "CreateCachedSprite");
             return code;
         }
 
         private static IEnumerable<CodeInstruction> LimitRenderTargets(IEnumerable<CodeInstruction> instructions)
+        {
+            return LimitTargetAllocations(instructions, OpCodes.Ldarg_1);
+        }
+
+        private static IEnumerable<CodeInstruction> LimitTargetAllocations(IEnumerable<CodeInstruction> instructions, OpCode sizeArgument)
         {
             var code = instructions.ToList();
             var oversamplingConstants = code.Take(code.FindIndex(instruction => IsCall(instruction, typeof(RenderTexture), "GetTemporary")))
@@ -365,15 +337,15 @@ namespace Codex.Spt.SharperIcons
 
             foreach (var constant in oversamplingConstants)
             {
-                ReplaceWithRenderQuery(code, constant, "ChooseOversampling");
+                ReplaceWithRenderQuery(code, constant, sizeArgument, "ChooseOversampling");
             }
-            ReplaceWithRenderQuery(code, samplesConstant, "ChooseSampleCount");
+            ReplaceWithRenderQuery(code, samplesConstant, sizeArgument, "ChooseSampleCount");
             return code;
         }
 
-        private static void ReplaceWithRenderQuery(List<CodeInstruction> code, CodeInstruction constant, string method)
+        private static void ReplaceWithRenderQuery(List<CodeInstruction> code, CodeInstruction constant, OpCode sizeArgument, string method)
         {
-            InsertBefore(code, constant, new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldarg_1));
+            InsertBefore(code, constant, new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(sizeArgument));
             constant.opcode = OpCodes.Call;
             constant.operand = AccessTools.DeclaredMethod(typeof(Plugin), method);
         }
