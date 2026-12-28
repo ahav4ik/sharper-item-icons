@@ -14,7 +14,6 @@ using EFT;
 using EFT.InventoryLogic;
 using EFT.UI.DragAndDrop;
 using UnityEngine;
-using UnityEngine.Experimental.Rendering;
 
 namespace Codex.Spt.SharperIcons
 {
@@ -24,8 +23,7 @@ namespace Codex.Spt.SharperIcons
         private const int MaximumUnfinishedRenders = 2;
         private const int MaximumQueuedWrites = 3;
         private static readonly List<CatalogProbe> UnfinishedRenders = new List<CatalogProbe>();
-        private static readonly AsyncLocal<CatalogProbe> RenderingCatalogProbe = new AsyncLocal<CatalogProbe>();
-        private static readonly GUIContent[] ScaleButtons = ScaleOptions.Select(option => new GUIContent(option)).ToArray();
+        private static GUIContent[] ScaleButtons;
 
         private static CatalogProbe activeCatalogProbe;
         private static CatalogJob catalogJob;
@@ -56,7 +54,7 @@ namespace Codex.Spt.SharperIcons
             internal Dictionary<string, Item> Presets;
             internal Dictionary<string, CatalogEntry> AwaitingValidation;
             internal readonly Dictionary<string, BundleRevision> Bundles = new Dictionary<string, BundleRevision>(StringComparer.Ordinal);
-            internal readonly Dictionary<Node<IEasyBundle>, string> BundleStamps = new Dictionary<Node<IEasyBundle>, string>();
+            internal readonly Dictionary<IntPtr, string> BundleStamps = new Dictionary<IntPtr, string>();
             internal int Validated;
             internal int Added;
             internal int Changed;
@@ -99,6 +97,7 @@ namespace Codex.Spt.SharperIcons
             internal string MissingResource;
             internal string AlternateBundle;
             internal Sprite RenderedSprite;
+            internal bool CameraSized;
             internal readonly List<Sprite> OwnedSprites = new List<Sprite>();
         }
 
@@ -151,6 +150,7 @@ namespace Codex.Spt.SharperIcons
                 GUILayout.Label("Apply resolution", catalogHeading);
                 GUI.enabled = enabled && catalogAvailable && !CatalogBusy;
                 int current = ReadConfiguredScale(selected) - StockScale;
+                ScaleButtons ??= ScaleOptions.Select(option => new GUIContent(option)).ToArray();
                 int choice = GUILayout.SelectionGrid(current, ScaleButtons, 6);
                 if (GUI.enabled && choice >= 0 && choice < ScaleOptions.Length && choice != current)
                 {
@@ -161,6 +161,11 @@ namespace Codex.Spt.SharperIcons
                 GUI.enabled = enabled;
                 GUILayout.Label("Selected x" + ScaleLabel(requested) + "  ·  In use x" + ScaleLabel(scale), catalogHeading);
                 GUI.enabled = enabled && ready;
+                if (copyHook && framingHook)
+                {
+                    if (GUILayout.Button(ExtraSamples ? "Sampling: Extra" : "Sampling: Classic (3.0)", GUILayout.ExpandWidth(false))) { SwitchSampling(); }
+                }
+                else GUILayout.Label("Extra sampling unavailable. See BepInEx log.", catalogText);
                 if (GUILayout.Button("Apply now", GUILayout.ExpandWidth(false))) { ApplyDisplayResolution(requested); }
                 GUI.enabled = enabled;
                 GUILayout.Label(!HasCheckedCatalog ? "Run Check to enable Apply now." :
@@ -171,6 +176,7 @@ namespace Codex.Spt.SharperIcons
                 GUILayout.BeginVertical(GUI.skin.box);
                 GUILayout.Label("Prepare thumbnails", catalogHeading);
                 GUILayout.Label(activeCache == null || activeCache.Folder == null ? "Saved cache: none" :
+                    !HasCompatibleIndex() ? "Previous cache inactive. Use Update to replace it, or render on demand." :
                     "Saved cache x" + ScaleLabel(activeCache.Scale), catalogText);
                 GUILayout.BeginHorizontal();
                 GUI.enabled = enabled && ready && requested > StockScale;
@@ -298,8 +304,8 @@ namespace Codex.Spt.SharperIcons
                 return;
             }
 
-            if (IsInRaid() || !Singleton<ItemFactory>.Instantiated || Singleton<ItemFactory>.Instance != job.Factory ||
-                !Singleton<ItemIconCreator>.Instantiated || Singleton<ItemIconCreator>.Instance != job.Creator)
+            if (job.StopReason == null && (IsInRaid() || !Singleton<ItemFactory>.Instantiated || Singleton<ItemFactory>.Instance.Pointer != job.Factory.Pointer ||
+                !Singleton<ItemIconCreator>.Instantiated || Singleton<ItemIconCreator>.Instance.Pointer != job.Creator.Pointer))
             {
                 job.StopReason = job.StopReason ?? "stopped after leaving the main menu";
             }
@@ -331,12 +337,12 @@ namespace Codex.Spt.SharperIcons
                 openedLock = OpenCatalogLock();
                 var factory = Singleton<ItemFactory>.Instance;
                 var entries = factory.ItemTemplates.Where(pair => pair.Value == null || pair.Value._type != NodeType.Node)
-                    .OrderBy(pair => pair.Key).Select(pair =>
+                    .Select(pair =>
                 {
-                        string id = pair.Key.ToString();
+                        string id = IdText(pair.Key);
                         return new CatalogEntry { Kind = "item", Id = id, TemplateId = id,
                             Name = pair.Value == null ? id : (pair.Value._name ?? id) };
-                    }).ToList();
+                    }).OrderBy(e => e.Id, StringComparer.Ordinal).ToList();
                 var presets = GetCatalogPresets(factory, entries);
                 catalogJob = new CatalogJob
                 {
@@ -346,6 +352,7 @@ namespace Codex.Spt.SharperIcons
                     PreviousCache = operation == CatalogOperation.UpdateChanges ? activeCache : null,
                     PreviousIndex = operation == CatalogOperation.UpdateChanges ? activeIndex : null
                 };
+                PluginLog.LogInfo(OperationLabel(operation) + " started with " + entries.Count + " entries including " + presets.Count + " presets/builds.");
                 SetStatus(update, OperationLabel(operation) + " starting | " + entries.Count + " entries");
             }
             catch (Exception error)
@@ -353,6 +360,7 @@ namespace Codex.Spt.SharperIcons
                 if (openedLock != null) { openedLock.Dispose(); }
                 SetStatus(update, "Could not open the item catalog.");
                 catalogError = error.GetBaseException().Message;
+                PluginLog.LogWarning("Could not open the item catalog: " + error);
             }
         }
 
@@ -376,11 +384,11 @@ namespace Codex.Spt.SharperIcons
                     }
                 }
             }
-            if (factory._weaponBuildsStorage != null)
+            if (factory.WeaponBuildsStorage?.WeaponBuilds != null)
             {
-                foreach (var pair in factory._weaponBuildsStorage.WeaponBuilds)
+                foreach (var pair in factory.WeaponBuildsStorage.WeaponBuilds)
                 {
-                    string id = pair.Key.ToString();
+                    string id = IdText(pair.Key);
                     if (pair.Value != null && pair.Value.Item != null && ids.Add(id))
                     {
                         AddPreset(result, entries, "build", id, pair.Value.HandbookName, pair.Value.Item);
@@ -396,7 +404,7 @@ namespace Codex.Spt.SharperIcons
             presets.Add(kind + "/" + id, item);
             if (entries != null)
             {
-                entries.Add(new CatalogEntry { Kind = kind, Id = id, Name = name, TemplateId = item.TemplateId.ToString() });
+                entries.Add(new CatalogEntry { Kind = kind, Id = id, Name = name, TemplateId = IdText(item.TemplateId) });
             }
         }
 
@@ -415,6 +423,8 @@ namespace Codex.Spt.SharperIcons
                 var entry = job.Entries[job.Next++];
                 DescribeCatalogEntry(job, entry);
                 Record(job, entry, entry.Status, entry.Details);
+                if (job.Next == 1 || job.Next % 1000 == 0)
+                    PluginLog.LogInfo("Check processed " + job.Next + "/" + job.Entries.Count + ", failures " + job.Failed);
             }
             while (job.Next < job.Entries.Count && --remainingThisFrame > 0 && budget.ElapsedMilliseconds < 4);
             ShowProgress(job);
@@ -500,16 +510,16 @@ namespace Codex.Spt.SharperIcons
                         throw new InvalidOperationException("This preset or build is no longer loaded.");
                     }
                     var parts = variant.GetAllItems().ToArray();
-                    var positions = new Dictionary<Item, int>();
+                    var positions = new Dictionary<IntPtr, int>();
                     revision.Append(IconsHash.GetItemHash(variant)).Append('\n');
                     foreach (var part in parts)
                     {
-                        positions.Add(part, positions.Count);
-                        var address = ReferenceEquals(part, variant) ? null : part.CurrentAddress;
+                        positions[part.Pointer] = positions.Count;
+                        var address = part.Pointer == variant.Pointer ? null : part.CurrentAddress;
                         var parent = address == null ? null : address.Container;
                         int position;
                         revision.Append(parent != null && parent.ParentItem != null &&
-                            positions.TryGetValue(parent.ParentItem, out position) ? position : -1)
+                            positions.TryGetValue(parent.ParentItem.Pointer, out position) ? position : -1)
                             .Append('/').Append(parent == null ? null : parent.ID).Append('\n');
                         AppendTemplateRevision(job, revision, part.Template);
                         AppendResourceRevision(job, revision, part.Prefab);
@@ -527,9 +537,20 @@ namespace Codex.Spt.SharperIcons
             }
         }
 
+        // IL2CPP nullable wrappers must never flow into StringBuilder.Append(object).
+        // Use the typed conversion for a concrete MongoID, including preset and build keys.
+        private static string IdText(MongoID id)
+        {
+            if (id is null) return string.Empty;
+            string text = id;
+            return text ?? string.Empty;
+        }
+
         private static void AppendTemplateRevision(CatalogJob job, StringBuilder revision, ItemTemplate template)
         {
-            revision.Append(template._id).Append('/').Append(template.ParentId).Append('/')
+            var parent = template.Parent;
+            string parentId = parent is null ? string.Empty : IdText(parent._id);
+            revision.Append(IdText(template._id)).Append('/').Append(parentId).Append('/')
                 .Append(template.GetType().FullName).Append('/').Append(template.Width).Append('x').Append(template.Height).Append('/')
                 .Append(template.ExtraSizeLeft).Append(',').Append(template.ExtraSizeRight).Append(',')
                 .Append(template.ExtraSizeUp).Append(',').Append(template.ExtraSizeDown).Append(',')
@@ -551,12 +572,19 @@ namespace Codex.Spt.SharperIcons
             {
                 var filters = slot == null ? null : slot.Filters;
                 if (filters == null || !filters.Any(filter => filter != null && filter.locked)) { continue; }
-                var plateFilter = Array.Find(filters, filter => filter != null && filter.Plate.HasValue);
-                if (plateFilter == null) { continue; }
-                ItemTemplate plate;
-                if (!job.Factory.ItemTemplates.TryGetValue(plateFilter.Plate.Value, out plate) || plate == null)
+                MongoID plateId = null;
+                foreach (var filter in filters)
                 {
-                    throw new InvalidOperationException("Missing default armor plate template: " + plateFilter.Plate.Value);
+                    if (filter is null) continue;
+                    var optional = filter.Plate;
+                    if (optional is null || !optional.hasValue) continue;
+                    plateId = optional.value;
+                    break;
+                }
+                if (plateId is null) continue;
+                if (!job.Factory.ItemTemplates.TryGetValue(plateId, out var plate) || plate is null)
+                {
+                    throw new InvalidOperationException("Missing default armor plate template: " + IdText(plateId));
                 }
                 revision.Append(slot.ID).Append('\n');
                 AppendTemplateRevision(job, revision, plate);
@@ -597,8 +625,8 @@ namespace Codex.Spt.SharperIcons
         {
             if (node == null) { return ""; }
             string stamp;
-            if (job.BundleStamps.TryGetValue(node, out stamp)) { return stamp; }
-            job.BundleStamps[node] = ""; // Protect against custom graphs with circular dependencies.
+            if (job.BundleStamps.TryGetValue(node.Pointer, out stamp)) { return stamp; }
+            job.BundleStamps[node.Pointer] = ""; // Protect against custom graphs with circular dependencies.
             var bundle = node.Data as EasyBundle;
             var revision = new StringBuilder(bundle == null ? "" : FileRevision(bundle._path));
             if (node.Dependencies != null)
@@ -609,7 +637,7 @@ namespace Codex.Spt.SharperIcons
                 }
             }
             stamp = HashText(revision.ToString());
-            job.BundleStamps[node] = stamp;
+            job.BundleStamps[node.Pointer] = stamp;
             return stamp;
         }
 
@@ -882,9 +910,7 @@ namespace Codex.Spt.SharperIcons
             var probe = new CatalogProbe { Item = item, Scale = job.Scale };
             job.Probe = probe;
             job.RenderingEntry = entry;
-            int previousScale = RenderScale.Value;
             activeCatalogProbe = probe;
-            RenderScale.Value = job.Scale;
             try
             {
                 probe.Icon = ItemViewFactory.LoadItemIcon(item, 1, false);
@@ -892,14 +918,12 @@ namespace Codex.Spt.SharperIcons
             finally
             {
                 activeCatalogProbe = null;
-                RenderScale.Value = previousScale;
             }
         }
 
-        private static bool TryStartCatalogRender(ItemIconCreator creator, ItemIcon icon, Item item, IntVec2 size, ref Task result)
+        private static bool TryStartCatalogRender(ItemIconCreator creator, ItemIcon icon, Item item, IntVec2 size, CatalogProbe probe)
         {
-            var probe = activeCatalogProbe;
-            if (probe == null || !ReferenceEquals(probe.Item, item))
+            if (probe == null || probe.Item.Pointer != item.Pointer)
             {
                 return false;
             }
@@ -918,7 +942,7 @@ namespace Codex.Spt.SharperIcons
                 if (known && resolved == null)
                 {
                     probe.MissingResource = "Bundle missing from the client manifest: " + key.path;
-                    probe.RenderTask = result = Task.CompletedTask;
+                    probe.RenderTask = Task.CompletedTask;
                     return true;
                 }
                 if (resolved != null && resolved != key.path && resource != null && key.path == resource.path)
@@ -926,24 +950,18 @@ namespace Codex.Spt.SharperIcons
                     probe.AlternateBundle = resolved;
                 }
             }
-            probe.RenderTask = result = RenderCatalogThumbnail(creator, icon, item, size, probe);
+            probe.RenderTask = RenderCatalogThumbnail(creator, icon, item, size, probe);
             return true;
         }
 
         private static async Task RenderCatalogThumbnail(ItemIconCreator creator, ItemIcon icon, Item item, IntVec2 size, CatalogProbe probe)
         {
-            var previousProbe = RenderingCatalogProbe.Value;
-            RenderingCatalogProbe.Value = probe;
-            try
-            {
-                var sprite = await creator.GetItemSpriteAsync(item, size);
-                probe.RenderedSprite = sprite;
-                icon.Sprite = sprite;
-            }
-            finally
-            {
-                RenderingCatalogProbe.Value = previousProbe;
-            }
+            var target = ModelSize(size, probe.Scale);
+            var (sprite, privateCapture) = await RenderModelAsync(creator, item, size, target, forCatalog: true);
+            probe.RenderedSprite = sprite;
+            probe.CameraSized = IsModelCapture(sprite, target);
+            if (probe.CameraSized && (privateCapture || DisposableCapture(sprite))) probe.OwnedSprites.Add(sprite);
+            icon.Sprite = sprite;
         }
 
         private static bool CompleteCatalogEntry(CatalogJob job, CatalogEntry entry)
@@ -960,15 +978,15 @@ namespace Codex.Spt.SharperIcons
             if (job.StopReason != null) { return true; }
 
             var source = probe.Icon == null ? null : probe.Icon.Sprite;
-            if (source == null || IsFactoryFallback(source))
+            if (source == null)
             {
                 if (probe.MissingResource != null)
                 {
                     Record(job, entry, "failed", probe.MissingResource);
                     return true;
                 }
-                if (source == null && probe.Icon != null && !HasFactoryFallbackIcon(probe.Icon) &&
-                    probe.RenderTask == null && !timedOut)
+                if (probe.Icon != null && probe.RenderTask == null && !timedOut &&
+                    Time.realtimeSinceStartup - probe.StartedAt < 1.5f)
                 {
                     return false;
                 }
@@ -977,7 +995,7 @@ namespace Codex.Spt.SharperIcons
             }
             if (probe.AlternateBundle != null) { entry.ResolvedBundle = probe.AlternateBundle; }
 
-            bool native = probe.NativeFile != null && ReferenceEquals(source, probe.RenderedSprite) && OwnsRenderedTexture(source);
+            bool native = probe.NativeFile != null && probe.RenderedSprite != null && source.Pointer == probe.RenderedSprite.Pointer && probe.CameraSized;
             string name = probe.NativeFile;
             if (!native)
             {
@@ -989,12 +1007,12 @@ namespace Codex.Spt.SharperIcons
             if (ReuseWrittenImage(job, entry, name)) { return true; }
 
             IntVec2 size;
-            Color32[] pixels = ReadCatalogPixels(source, job.Scale, out size);
+            Color32[] pixels = ReadCatalogPixels(source, native ? StockScale : job.Scale, out size);
             string path = CatalogImagePath(job.Staging, name);
             var write = new ThumbnailWrite { FileName = name };
             write.Task = Task.Run(() =>
             {
-                var png = ImageConversion.EncodeArrayToPNG(pixels, GraphicsFormat.R8G8B8A8_UNorm, (uint)size.X, (uint)size.Y);
+                var png = EncodePng(pixels, size.X, size.Y);
                 return StorePng(path, png, size);
             });
             write.Entries.Add(entry);
@@ -1127,7 +1145,8 @@ namespace Codex.Spt.SharperIcons
             bool published = false;
             if (job.Update && job.StopReason == null)
             {
-                if (job.Staging == null || job.VerifyingCache == null || job.VerifyingCache.Status != TaskStatus.RanToCompletion)
+                if (job.Succeeded == 0) job.StopReason = "no usable thumbnails, kept previous cache";
+                else if (job.Staging == null || job.VerifyingCache == null || job.VerifyingCache.Status != TaskStatus.RanToCompletion)
                 {
                     job.StopReason = "could not build a new cache";
                 }

@@ -7,24 +7,50 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using BepInEx.Bootstrap;
+using BepInEx.Unity.IL2CPP;
 using EFT.InventoryLogic;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Codex.Spt.SharperIcons
 {
     public sealed partial class Plugin
     {
-        private const int CatalogSchema = 5;
-        private const int CacheSchema = 1;
+        private const int CatalogSchema = 6;
+        private const int CacheSchema = 2;
         private const int MaximumPngBytes = (int)(PixelBudget * 5);
         private static readonly List<Task> CatalogReads = new List<Task>();
         private static IconCache activeCache;
         private static IconCacheIndex activeIndex;
         private static CatalogSnapshot checkedCatalog;
-        private static string originalGameCache;
+        private static readonly JsonSerializerOptions JsonOptions = new()
+        {
+            IncludeFields = true, WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+        };
         private static string rendererRevision;
+        private static bool ExtraSamples => activeCache?.ExtraSampling ?? true;
+
+        private static void SwitchSampling()
+        {
+            if (CatalogBusy || !catalogAvailable || !HasCheckedCatalog) return;
+            try
+            {
+                using (OpenCatalogLock())
+                {
+                    var saved = ReadCachePointer() ?? new IconCache { Scale = scale };
+                    saved.ExtraSampling = !ExtraSamples;
+                    var index = saved.Folder == activeCache.Folder && saved.Format == activeCache.Format
+                        ? activeIndex : ReadCacheIndex(saved);
+                    WriteJson(ActiveCachePath, saved);
+                    activeCache = saved;
+                    activeIndex = index;
+                    rendererRevision = null;
+                }
+                ScheduleRefresh();
+                applyStatus = "Sampling changed. Visible icons refresh first.";
+            }
+            catch (Exception ex) { applyStatus = "Could not change sampling. " + ex.Message; }
+        }
 
         private static string CatalogImageRoot
         {
@@ -43,9 +69,8 @@ namespace Codex.Spt.SharperIcons
         {
             public string Folder;
             public int Scale;
-            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
             public int? DisplayScale;
-            [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+            public bool? ExtraSampling;
             public int Format;
         }
 
@@ -123,13 +148,10 @@ namespace Codex.Spt.SharperIcons
             public int Skipped;
             public int Failed;
             public int Pending;
-            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
             public bool? CachePublished;
             public int? Staged;
             public int? Reused;
-            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
             public int? AppliedEntries { get; set; }
-            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
             public int? Saved;
             public int Added;
             public int Changed;
@@ -154,7 +176,7 @@ namespace Codex.Spt.SharperIcons
             }
             try
             {
-                return JsonConvert.DeserializeObject<T>(File.ReadAllText(path));
+                return JsonSerializer.Deserialize<T>(File.ReadAllBytes(path), JsonOptions);
             }
             catch (Exception error)
             {
@@ -165,7 +187,7 @@ namespace Codex.Spt.SharperIcons
 
         private static void WriteJson(string path, object value)
         {
-            var bytes = new UTF8Encoding(false).GetBytes(JsonConvert.SerializeObject(value, Formatting.Indented));
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions);
             WriteCatalogFile(path, bytes);
         }
 
@@ -182,7 +204,7 @@ namespace Codex.Spt.SharperIcons
             activeCache = ReadCachePointer();
             if (activeCache == null)
             {
-                activeCache = ImportLegacyCache(configured);
+                activeCache = new IconCache { Scale = configured };
                 try
                 {
                     WriteJson(ActiveCachePath, activeCache);
@@ -210,7 +232,7 @@ namespace Codex.Spt.SharperIcons
             var cache = ReadJson<IconCache>(ActiveCachePath);
             int folderScale;
             return cache != null && cache.Scale >= StockScale && cache.Scale <= MaximumScale &&
-                (cache.Folder == null || (TryParseCacheFolder(cache.Folder, out folderScale) && folderScale == cache.Scale))
+                (cache.Folder == null || (cache.Format == CacheSchema && TryParseCacheFolder(cache.Folder, out folderScale) && folderScale == cache.Scale))
                 ? cache : null;
         }
 
@@ -246,31 +268,12 @@ namespace Codex.Spt.SharperIcons
                 image.Digest != null && image.Digest.Length == 64;
         }
 
-        private static IconCache ImportLegacyCache(int configured)
-        {
-            var previous = ReadJson<JObject>(Path.Combine(CatalogConfigRoot, "catalog.json"));
-            var oldValue = previous == null ? null : previous["Resolution"];
-            decimal oldResolution;
-            int tenths = oldValue != null &&
-                decimal.TryParse(oldValue.ToString(Formatting.None), NumberStyles.AllowDecimalPoint,
-                    CultureInfo.InvariantCulture, out oldResolution) && oldResolution >= 1m && oldResolution <= 2m
-                ? (int)(oldResolution * 10m) : configured;
-            string folder = "x" + tenths.ToString(CultureInfo.InvariantCulture);
-            return Directory.Exists(Path.Combine(CatalogImageRoot, folder))
-                ? new IconCache { Folder = folder, Scale = tenths }
-                : new IconCache { Scale = configured };
-        }
-
         private static bool TryParseCacheFolder(string name, out int tenths)
         {
             tenths = 0;
             if (string.IsNullOrEmpty(name))
             {
                 return false;
-            }
-            if (name.Length == 3 && name[0] == 'x')
-            {
-                return ParseSupportedScale(name.Substring(1), out tenths);
             }
             Guid id;
             return name.Length == 39 && name.StartsWith("set-", StringComparison.Ordinal) && name[6] == '-' &&
@@ -314,11 +317,13 @@ namespace Codex.Spt.SharperIcons
         {
             if (rendererRevision == null)
             {
-                var revision = new StringBuilder(TargetAssemblyId).Append('/').Append(CacheSchema).Append('/').Append(maximumTextureSize);
-                foreach (var plugin in Chainloader.PluginInfos.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+                var revision = new StringBuilder(TargetAssemblyId).Append('/').Append(CacheSchema).Append('/').Append(maximumTextureSize)
+                    .Append(framingHook ? "/grid" : "/native").Append(copyHook ? "/resolve" : "/default")
+                    .Append(ExtraSamples ? "/extra" : "/classic");
+                foreach (var plugin in IL2CPPChainloader.Instance.Plugins.OrderBy(pair => pair.Key, StringComparer.Ordinal))
                 {
                     if (plugin.Key == Id) { continue; }
-                    revision.Append('\n').Append(plugin.Key).Append('/').Append(plugin.Value.Metadata.Version).Append('/')
+                    revision.Append('\n').Append(plugin.Key).Append('/').Append(plugin.Value.Metadata.Version.ToString()).Append('/')
                         .Append(FileRevision(plugin.Value.Location));
                 }
                 rendererRevision = HashText(revision.ToString());
@@ -348,7 +353,7 @@ namespace Codex.Spt.SharperIcons
         private static string CatalogFileName(Item item, int hash, IntVec2 size, bool external)
         {
             var resource = item.Prefab;
-            return BuildCatalogFileName(item.TemplateId.ToString(), hash, size,
+            return BuildCatalogFileName(IdText(item.TemplateId), hash, size,
                 resource == null ? null : resource.path + "\n" + resource.rcid, external);
         }
 
@@ -372,7 +377,7 @@ namespace Codex.Spt.SharperIcons
         private static void AppendModelParts(StringBuilder revision, Item item)
         {
             var prefab = item.Prefab;
-            revision.Append('[').Append(item.TemplateId).Append('/').Append(IconsHash.HashForItem(item)).Append('/')
+            revision.Append('[').Append(IdText(item.TemplateId)).Append('/').Append(IconsHash.HashForItem(item)).Append('/')
                 .Append(prefab == null ? null : prefab.path).Append('/').Append(prefab == null ? null : prefab.rcid).Append('\n');
             var collection = item as ContainerCollection;
             if (collection != null && !item.HideEntrails)
@@ -388,10 +393,12 @@ namespace Codex.Spt.SharperIcons
 
         private static string CatalogImagePath(IconCache cache, string fileName)
         {
+            if (fileName != "index.json" && !IsValidCacheImageName(fileName))
+                throw new InvalidDataException("Invalid thumbnail filename.");
             return Path.Combine(CatalogImageRoot, cache.Folder, fileName);
         }
 
-        private static bool TryGetCatalogImage(Item item, int hash, IntVec2 size, out string path)
+        private static bool TryGetCatalogImage(Item item, int hash, IntVec2 size, out string path, string variant = null)
         {
             path = null;
             if (!CanUsePreparedCache(scale) || item == null)
@@ -409,7 +416,7 @@ namespace Codex.Spt.SharperIcons
                     {
                         return false;
                     }
-                    name = CatalogFileWithVariant(name, GetModelVariant(item));
+                    name = CatalogFileWithVariant(name, variant ?? GetModelVariant(item));
                     if (!activeIndex.Images.TryGetValue(name, out image)) { return false; }
                     bytes = image.Bytes;
                 }
@@ -607,7 +614,7 @@ namespace Codex.Spt.SharperIcons
                     {
                         var onDisk = ReadCachePointer();
                         var saved = onDisk ?? new IconCache
-                            { Folder = activeCache.Folder, Format = activeCache.Format, Scale = activeCache.Scale };
+                            { Folder = activeCache.Folder, Format = activeCache.Format, Scale = activeCache.Scale, ExtraSampling = ExtraSamples };
                         var index = saved.Folder == activeCache.Folder && saved.Format == activeCache.Format
                             ? activeIndex : ReadCacheIndex(saved);
                         saved.DisplayScale = requested;
@@ -616,8 +623,8 @@ namespace Codex.Spt.SharperIcons
                         activeIndex = index;
                         scale = requested;
                     }
+                    ScheduleRefresh();
                 }
-                ScheduleRefresh();
                 applyStatus = requested == StockScale ? "Original resolution is in use." :
                     "Applied x" + ScaleLabel(requested) + ". Icons refresh as you see them.";
             }
@@ -631,6 +638,7 @@ namespace Codex.Spt.SharperIcons
         private static void PublishPreparedCache(IconCache replacement, IconCacheIndex index)
         {
             var onDisk = ReadCachePointer();
+            replacement.ExtraSampling = ExtraSamples;
             replacement.DisplayScale = onDisk == null ? scale : onDisk.DisplayScale ?? scale;
             WriteJson(ActiveCachePath, replacement);
             activeCache = replacement;
@@ -654,7 +662,7 @@ namespace Codex.Spt.SharperIcons
                 counts += " | " + report.Staged.Value + " prepared, " + (report.Reused ?? 0) + " reused, " +
                     (report.Saved ?? report.AppliedEntries ?? 0) + " saved";
             }
-            if (report.Operation.StartsWith("Update", StringComparison.Ordinal) &&
+            if (report.Operation?.StartsWith("Update", StringComparison.Ordinal) == true &&
                 report.Added + report.Changed + report.Removed > 0)
             {
                 counts += " | " + report.Added + " added, " + report.Changed + " changed, " + report.Removed + " removed";
@@ -667,7 +675,6 @@ namespace Codex.Spt.SharperIcons
         {
             string liveFolder = activeCache.Folder;
             var reads = CatalogReads.Where(read => !read.IsCompleted).ToArray();
-            string oldGameCache = originalGameCache;
             return Task.Run(() =>
             {
                 try
@@ -676,7 +683,7 @@ namespace Codex.Spt.SharperIcons
                     {
                         if (WaitForCatalogReads(reads))
                         {
-                            RemoveOldCaches(liveFolder, oldGameCache);
+                            RemoveOldCaches(liveFolder);
                         }
                         else
                         {
@@ -709,7 +716,7 @@ namespace Codex.Spt.SharperIcons
             }
         }
 
-        private static void RemoveOldCaches(string keep, string gameCache)
+        private static void RemoveOldCaches(string keep)
         {
             if (Directory.Exists(CatalogImageRoot) && !IsLink(CatalogImageRoot))
             {
@@ -717,44 +724,12 @@ namespace Codex.Spt.SharperIcons
                 {
                     string name = Path.GetFileName(directory);
                     int ignored;
-                    if (name != keep && TryParseCacheFolder(name, out ignored))
+                    if (name != keep && name.StartsWith("set-", StringComparison.Ordinal) && TryParseCacheFolder(name, out ignored))
                     {
                         DeleteIconCacheFolder(CatalogImageRoot, name);
                     }
                 }
             }
-            if (!string.IsNullOrEmpty(gameCache) && Directory.Exists(gameCache) && !IsLink(gameCache))
-            {
-                foreach (string directory in Directory.GetDirectories(gameCache))
-                {
-                    string name = Path.GetFileName(directory);
-                    if (IsOldPluginCache(name))
-                    {
-                        DeleteIconCacheFolder(gameCache, name);
-                    }
-                }
-            }
-        }
-
-        private static bool IsOldPluginCache(string name)
-        {
-            if (!name.StartsWith(CacheNamespacePrefix, StringComparison.Ordinal))
-            {
-                return false;
-            }
-            string tail = name.Substring(CacheNamespacePrefix.Length);
-            int suffix = tail.IndexOf('-');
-            string number = suffix < 0 ? tail : tail.Substring(0, suffix);
-            if (!ScaleOptions.Skip(1).Any(option =>
-                string.Equals(option.TrimEnd('0').TrimEnd('.'), number, StringComparison.Ordinal)))
-            {
-                return false;
-            }
-            if (suffix < 0) { return true; }
-            string generation = tail.Substring(suffix);
-            int ignored;
-            return generation == "-v4" || (generation.StartsWith("-v3-", StringComparison.Ordinal) &&
-                int.TryParse(generation.Substring(4), NumberStyles.None, CultureInfo.InvariantCulture, out ignored));
         }
 
         private static bool IsLink(string path)
@@ -765,7 +740,7 @@ namespace Codex.Spt.SharperIcons
         private static void DeleteIconCacheFolder(string root, string name)
         {
             int ignored;
-            if (name == null || (!TryParseCacheFolder(name, out ignored) && !IsOldPluginCache(name)))
+            if (name == null || !name.StartsWith("set-", StringComparison.Ordinal) || !TryParseCacheFolder(name, out ignored))
             {
                 return;
             }

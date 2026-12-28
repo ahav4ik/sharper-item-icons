@@ -1,203 +1,26 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
-using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
-using System.Threading.Tasks;
 using EFT.InventoryLogic;
 using EFT.UI.DragAndDrop;
-using HarmonyLib;
 using UnityEngine;
 
 namespace Codex.Spt.SharperIcons
 {
     public sealed partial class Plugin
     {
-        private static readonly ConditionalWeakTable<Sprite, SpriteMark> ProducedSprites =
-            new ConditionalWeakTable<Sprite, SpriteMark>();
-        private static readonly ConditionalWeakTable<Sprite, object> FactoryFallbacks =
-            new ConditionalWeakTable<Sprite, object>();
-        private static readonly ConditionalWeakTable<ItemIcon, object> FactoryFallbackIcons =
-            new ConditionalWeakTable<ItemIcon, object>();
-        private static readonly ConditionalWeakTable<Sprite, Dictionary<int, StaticVariant>> StaticVariants =
-            new ConditionalWeakTable<Sprite, Dictionary<int, StaticVariant>>();
         private static readonly ConditionalWeakTable<Sprite, SourceSignature> StaticSignatures =
             new ConditionalWeakTable<Sprite, SourceSignature>();
-        private static readonly ConditionalWeakTable<ItemIcon, ExternalIconRequest> ExternalIcons =
-            new ConditionalWeakTable<ItemIcon, ExternalIconRequest>();
-        private static readonly List<WeakReference<ExternalIconRequest>> SeenExternalIcons =
-            new List<WeakReference<ExternalIconRequest>>();
-        private static readonly Queue<ExternalIconRequest> ExternalRefresh = new Queue<ExternalIconRequest>();
-        private static bool refreshingExternalIcon;
-
-        private sealed class SpriteMark
-        {
-            internal readonly bool OwnsTexture;
-            internal SpriteMark(bool ownsTexture) { OwnsTexture = ownsTexture; }
-        }
-
-        private sealed class StaticVariant
-        {
-            internal readonly int Revision;
-            internal readonly uint SourceVersion;
-            internal readonly Sprite Sprite;
-
-            internal StaticVariant(int revision, uint sourceVersion, Sprite sprite)
-            {
-                Revision = revision;
-                SourceVersion = sourceVersion;
-                Sprite = sprite;
-            }
-        }
-
         private sealed class SourceSignature
         {
             internal uint Version;
             internal string Value;
         }
 
-        private sealed class ExternalIconRequest
-        {
-            internal readonly ItemIcon Icon;
-            internal readonly WeakReference<Item> Item = new WeakReference<Item>(null);
-            internal int ScaleFactor;
-
-            internal ExternalIconRequest(ItemIcon icon) { Icon = icon; }
-        }
-
-        private static void InstallItemSpritePatches(Harmony harmony)
-        {
-            harmony.Patch(AccessTools.DeclaredMethod(typeof(ItemViewFactory), "GetItemSpriteAsync"),
-                postfix: new HarmonyMethod(AccessTools.DeclaredMethod(typeof(Plugin), "ScalePreviewSprite")) { priority = Priority.Last });
-
-            // Scale only display reads. The game's item cache still owns and cleans up its original sprites.
-            string[] views =
-            {
-                "EFT.UI.DragAndDrop.ItemView:IconChangedHandler",
-                "EFT.UI.DragAndDrop.DraggedItemView:OnIconChanged",
-                "EFT.HandBook.EntityIcon:IconChangedHandler",
-                "EFT.UI.ItemIconView:OnIconChanged",
-                "EFT.UI.SelectingItemView:IconChangedHandler",
-                "EFT.UI.ItemWideView:Show",
-                "EFT.UI.KeyCardItem:OnIconChanged",
-                "EFT.UI.CardSelectionPanel:IconChangedHandler",
-                "EFT.UI.ItemOnGrid+CG_Show:method_0",
-                "EFT.ItemRequirementsPanel+CG_CreateItemsViews:method_0",
-                "EFT.ItemRequirementsPanel+CG_Class1812:method_0",
-                "EFT.ProfileEditor.UI.DressRoomEquipmentItemView+CG_Show:method_1"
-            };
-            foreach (string view in views)
-            {
-                var method = AccessTools.Method(view);
-                if (method != null)
-                {
-                    harmony.Patch(method, transpiler: PatchMethod("UseScaledDisplaySprite"));
-                }
-            }
-        }
-
-        private static IEnumerable<CodeInstruction> UseScaledDisplaySprite(IEnumerable<CodeInstruction> instructions)
-        {
-            var getter = AccessTools.PropertyGetter(typeof(ItemIcon), "Sprite");
-            var code = instructions.ToList();
-            foreach (var instruction in code.Where(item => item.Calls(getter)))
-            {
-                instruction.opcode = OpCodes.Call;
-                instruction.operand = AccessTools.DeclaredMethod(typeof(Plugin), "ReadItemDisplaySprite");
-            }
-            return code;
-        }
-
-        private static IEnumerable<CodeInstruction> MarkFactoryFallback(IEnumerable<CodeInstruction> instructions)
-        {
-            var code = instructions.ToList();
-            var setter = AccessTools.PropertySetter(typeof(ItemIcon), "Sprite");
-            var assignment = code.Single(instruction => instruction.Calls(setter));
-            assignment.opcode = OpCodes.Call;
-            assignment.operand = AccessTools.DeclaredMethod(typeof(Plugin), "AssignFactoryFallback");
-            return code;
-        }
-
-        private static void AssignFactoryFallback(ItemIcon icon, Sprite sprite)
-        {
-            FactoryFallbackIcons.GetOrCreateValue(icon);
-            if (sprite != null)
-            {
-                FactoryFallbacks.GetOrCreateValue(sprite);
-            }
-            icon.Sprite = sprite;
-        }
-
-        private static bool HasFactoryFallbackIcon(ItemIcon icon)
-        {
-            object marker;
-            return FactoryFallbackIcons.TryGetValue(icon, out marker);
-        }
-
-        private static bool IsFactoryFallback(Sprite sprite)
-        {
-            object ignored;
-            return sprite != null && FactoryFallbacks.TryGetValue(sprite, out ignored);
-        }
-
-        private static int SelectedRenderScale()
-        {
-            int scoped = RenderScale.Value;
-            return scoped == 0 ? scale : scoped;
-        }
-
-        private static void MarkScaledSprite(Sprite sprite, bool ownsTexture)
-        {
-            if (sprite != null)
-            {
-                ProducedSprites.GetValue(sprite, key => new SpriteMark(ownsTexture));
-            }
-        }
-
-        private static bool OwnsRenderedTexture(Sprite sprite)
-        {
-            SpriteMark marker;
-            return sprite != null && ProducedSprites.TryGetValue(sprite, out marker) && marker.OwnsTexture;
-        }
-
         private static bool NeedsStaticScale(Sprite sprite, int tenths)
         {
-            SpriteMark marker;
-            return tenths > StockScale && sprite != null && !ProducedSprites.TryGetValue(sprite, out marker);
-        }
-
-        private static Sprite ReadItemDisplaySprite(ItemIcon icon)
-        {
-            var sprite = icon.Sprite;
-            if (IsFactoryFallback(sprite) || !NeedsStaticScale(sprite, scale)) { return sprite; }
-            IconRequest native;
-            ExternalIconRequest external;
-            Item item;
-            if (IconRequests.TryGetValue(icon, out native) && native.Item.TryGetTarget(out item))
-            {
-                return GetStaticVariant(sprite, scale, item, native.Size, 1);
-            }
-            if (ExternalIcons.TryGetValue(icon, out external) && external.Item.TryGetTarget(out item))
-            {
-                return GetStaticVariant(sprite, scale, item, null, external.ScaleFactor);
-            }
-            return GetStaticVariant(sprite, scale, null, null, 1);
-        }
-
-        private static void ScalePreviewSprite(Item item, int scaleFactor, ref Task<Sprite> __result)
-        {
-            int tenths = SelectedRenderScale();
-            if (tenths > StockScale && __result != null)
-            {
-                __result = ScalePreviewWhenReady(__result, tenths, item, scaleFactor);
-            }
-        }
-
-        private static async Task<Sprite> ScalePreviewWhenReady(Task<Sprite> render, int tenths, Item item, int scaleFactor)
-        {
-            var sprite = await render;
-            return IsFactoryFallback(sprite) ? sprite : GetStaticVariant(sprite, tenths, item, null, scaleFactor);
+            return tenths > StockScale && sprite != null;
         }
 
         private static Sprite GetStaticVariant(Sprite source, int tenths, Item item, IntVec2? nativeSize, int scaleFactor)
@@ -206,16 +29,8 @@ namespace Codex.Spt.SharperIcons
             {
                 return source;
             }
-            var variants = StaticVariants.GetValue(source, key => new Dictionary<int, StaticVariant>());
             var texture = source.texture;
-            if (texture == null) { return source; }
-            uint version = texture.updateCount;
-            StaticVariant variant;
-            if (variants.TryGetValue(tenths, out variant) && variant.Revision == refreshRevision && variant.SourceVersion == version)
-            {
-                return variant.Sprite == null ? source : variant.Sprite;
-            }
-
+            if (texture == null) return source;
             Sprite scaled = null;
             Texture2D copy = null;
             try
@@ -240,7 +55,7 @@ namespace Codex.Spt.SharperIcons
                         throw new InvalidOperationException("Unity could not create the scaled sprite.");
                     }
                     copy.Apply(false, true);
-                    MarkScaledSprite(scaled, false);
+
                 }
             }
             catch (Exception error)
@@ -248,9 +63,8 @@ namespace Codex.Spt.SharperIcons
                 if (scaled != null) { UnityEngine.Object.Destroy(scaled); }
                 if (copy != null) { UnityEngine.Object.Destroy(copy); }
                 scaled = null;
-                PluginLog.LogDebug("Kept the source item sprite: " + error.Message);
+                if (LoggedSources.Add("sprite-copy-failed")) PluginLog.LogWarning("Kept the source item sprite: " + error);
             }
-            variants[tenths] = new StaticVariant(refreshRevision, version, scaled);
             return scaled == null ? source : scaled;
         }
 
@@ -332,7 +146,7 @@ namespace Codex.Spt.SharperIcons
                 region = source.textureRect;
                 offset = source.textureRectOffset;
             }
-            catch (UnityException)
+            catch (Exception)
             {
                 return CopyPackedSprite(source, size);
             }
@@ -364,38 +178,68 @@ namespace Codex.Spt.SharperIcons
             return Math.Max(0, Math.Min(limit, (int)Math.Round(pixel, MidpointRounding.AwayFromZero)));
         }
 
+        // Build 48982 has the two-argument Blit. The scale/offset overload calls a missing
+        // native entry point. Crop the atlas at native resolution before scaling the isolated tile.
         private static Texture2D CopyTextureRegion(Texture2D texture, Rect region, IntVec2 size, RectInt placement)
         {
-            var activeTexture = RenderTexture.active;
-            var buffer = RenderTexture.GetTemporary(placement.width, placement.height, 0, RenderTextureFormat.ARGB32);
-            Texture2D copy = null;
+            CheckTextureBudget(size);
+            int tw = texture.width, th = texture.height;
+            int left = ClampPixel(region.x, tw), bottom = ClampPixel(region.y, th);
+            int width = ClampPixel(region.xMax, tw) - left, height = ClampPixel(region.yMax, th) - bottom;
+            if (width <= 0 || height <= 0 || placement.width <= 0 || placement.height <= 0 ||
+                placement.x < 0 || placement.y < 0 || placement.xMax > size.X || placement.yMax > size.Y)
+                throw new InvalidOperationException("Invalid item sprite crop or padding.");
+            bool full = left == 0 && bottom == 0 && width == tw && height == th;
+            bool resize = width != placement.width || height != placement.height;
+            var prior = RenderTexture.active;
+            RenderTexture buffer = null;
+            Texture2D crop = null, copy = null;
             try
             {
-                var uvScale = new Vector2(region.width / texture.width, region.height / texture.height);
-                var uvOffset = new Vector2(region.x / texture.width, region.y / texture.height);
-                Graphics.Blit(texture, buffer, uvScale, uvOffset);
-                RenderTexture.active = buffer;
+                if (!full)
+                {
+                    if (tw > maximumTextureSize || th > maximumTextureSize)
+                        throw new InvalidOperationException("Item atlas exceeds the render target limit.");
+                    buffer = RenderTexture.GetTemporary(tw, th, 0, RenderTextureFormat.ARGB32);
+                    Graphics.Blit(texture, buffer);
+                    RenderTexture.active = buffer;
+                    if (resize)
+                    {
+                        CheckTextureBudget(new IntVec2 { X = width, Y = height });
+                        crop = new Texture2D(width, height, TextureFormat.RGBA32, false);
+                        crop.ReadPixels(new Rect(left, bottom, width, height), 0, 0, false);
+                        crop.wrapMode = TextureWrapMode.Clamp;
+                        crop.filterMode = FilterMode.Bilinear;
+                        crop.Apply(false, false);
+                        RenderTexture.active = prior;
+                        RenderTexture.ReleaseTemporary(buffer);
+                        buffer = null;
+                    }
+                }
+                if (full || resize)
+                {
+                    buffer = RenderTexture.GetTemporary(placement.width, placement.height, 0, RenderTextureFormat.ARGB32);
+                    Graphics.Blit(full ? texture : crop, buffer);
+                    RenderTexture.active = buffer;
+                    left = bottom = 0;
+                }
                 copy = new Texture2D(size.X, size.Y, TextureFormat.RGBA32, false);
                 if (placement.width != size.X || placement.height != size.Y)
-                {
-                    copy.SetPixels32(new Color32[size.X * size.Y]);
-                }
-                copy.ReadPixels(new Rect(0, 0, placement.width, placement.height), placement.x, placement.y);
+                    copy.SetPixels32(new Color32[size.X * size.Y], 0);
+                copy.ReadPixels(new Rect(left, bottom, placement.width, placement.height), placement.x, placement.y, false);
                 copy.Apply(false, false);
                 return copy;
             }
             catch
             {
-                if (copy != null)
-                {
-                    UnityEngine.Object.Destroy(copy);
-                }
+                if (copy != null) UnityEngine.Object.Destroy(copy);
                 throw;
             }
             finally
             {
-                RenderTexture.active = activeTexture;
-                RenderTexture.ReleaseTemporary(buffer);
+                RenderTexture.active = prior;
+                if (buffer != null) RenderTexture.ReleaseTemporary(buffer);
+                if (crop != null) UnityEngine.Object.Destroy(crop);
             }
         }
 
@@ -403,9 +247,9 @@ namespace Codex.Spt.SharperIcons
         {
             // Tight and rotated atlases describe the image through its mesh and UVs.
             var texture = source.texture;
-            var uv = source.uv;
-            var vertices = source.vertices;
-            var indices = source.triangles;
+            Vector2[] uv = source.uv;
+            Vector2[] vertices = source.vertices;
+            ushort[] indices = source.triangles;
             if (uv.Length == 0 || vertices.Length != uv.Length || indices.Length < 3)
             {
                 throw new InvalidOperationException("The packed sprite has no usable image geometry.");
@@ -420,7 +264,7 @@ namespace Codex.Spt.SharperIcons
                 new RectInt(0, 0, regionSize.X, regionSize.Y));
             try
             {
-                var input = region.GetPixels32();
+                Color32[] input = region.GetPixels32();
                 var output = new Color32[size.X * size.Y];
                 var bounds = source.rect;
                 var pivot = source.pivot;
@@ -532,7 +376,7 @@ namespace Codex.Spt.SharperIcons
                 {
                     return texture.GetPixels32();
                 }
-                catch (UnityException)
+                catch (Exception)
                 {
                     // Some source texture formats require a render-target copy even when readable.
                 }
@@ -548,78 +392,5 @@ namespace Codex.Spt.SharperIcons
             }
         }
 
-        private static void TrackExternalIcon(Item item, int scaleFactor, ItemIcon icon)
-        {
-            if (refreshingExternalIcon || IsFactoryFallback(icon.Sprite))
-            {
-                return;
-            }
-            var request = ExternalIcons.GetValue(icon, key =>
-            {
-                var tracked = new ExternalIconRequest(key);
-                if ((SeenExternalIcons.Count & 255) == 255)
-                {
-                    SeenExternalIcons.RemoveAll(old =>
-                    {
-                        ExternalIconRequest ignored;
-                        return !old.TryGetTarget(out ignored);
-                    });
-                }
-                SeenExternalIcons.Add(new WeakReference<ExternalIconRequest>(tracked));
-                return tracked;
-            });
-            request.Item.SetTarget(item);
-            request.ScaleFactor = scaleFactor;
-        }
-
-        private static void ScheduleExternalIconRefresh()
-        {
-            ExternalRefresh.Clear();
-            for (int index = SeenExternalIcons.Count - 1; index >= 0; index--)
-            {
-                ExternalIconRequest request;
-                if (!SeenExternalIcons[index].TryGetTarget(out request))
-                {
-                    SeenExternalIcons.RemoveAt(index);
-                }
-                else if (IconChangedSubscribers == null || IconChangedSubscribers.GetValue(request.Icon.Changed) != null)
-                {
-                    ExternalRefresh.Enqueue(request);
-                }
-            }
-        }
-
-        private static void PumpExternalIconRefresh()
-        {
-            if (ExternalRefresh.Count == 0)
-            {
-                return;
-            }
-            var request = ExternalRefresh.Dequeue();
-            Item item;
-            if (!request.Item.TryGetTarget(out item))
-            {
-                return;
-            }
-
-            try
-            {
-                refreshingExternalIcon = true;
-                var refreshed = ItemViewFactory.LoadItemIcon(item, request.ScaleFactor, false);
-                if (refreshed != null && refreshed.Sprite != null && !IsFactoryFallback(refreshed.Sprite))
-                {
-                    request.Icon.Sprite = refreshed.Sprite;
-                    request.Icon.Changed.Invoke();
-                }
-            }
-            catch (Exception error)
-            {
-                PluginLog.LogDebug("Kept an external item icon: " + error.Message);
-            }
-            finally
-            {
-                refreshingExternalIcon = false;
-            }
-        }
     }
 }

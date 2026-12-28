@@ -1,15 +1,9 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Reflection;
-using System.Reflection.Emit;
-using System.Runtime.CompilerServices;
-using System.Threading;
-using System.Threading.Tasks;
-using BepInEx.Bootstrap;
-using EFT;
+using BepInEx.Unity.IL2CPP;
 using EFT.InventoryLogic;
-using HarmonyLib;
+using EFT.UI.DragAndDrop;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
 namespace Codex.Spt.SharperIcons
@@ -19,239 +13,140 @@ namespace Codex.Spt.SharperIcons
         private const string CamoPluginId = "7Bpencil.WeaponCamoAndStickers";
         private const string TransmogPluginId = "com.fums.transmogged";
         private const string FultonPluginId = "com.tylevo.tsc2.fulton";
-        private static readonly ConditionalWeakTable<Sprite, Dictionary<IntVec2, Sprite>> FultonSprites =
-            new ConditionalWeakTable<Sprite, Dictionary<IntVec2, Sprite>>();
-        private static readonly AsyncLocal<ItemIconCreator> RenderBundleCreator = new AsyncLocal<ItemIconCreator>();
 
-        private static void InstallCatalogRendererPatches(Harmony harmony)
+        private static void InstallPatches()
         {
-            var render = RequireMethod(typeof(ItemIconCreator), "RenderModel");
-            var stateMachine = render.GetCustomAttribute<AsyncStateMachineAttribute>().StateMachineType;
-            harmony.Patch(RequireMethod(stateMachine, "MoveNext"), transpiler: PatchMethod("HandleOptionalPreviewPivot"));
-            harmony.Patch(render, prefix: PatchMethod("BeginBundleAlias"), finalizer: PatchMethod("EndBundleAlias"));
-            harmony.Patch(AccessTools.PropertyGetter(typeof(Item), "Prefab"), postfix: PatchMethod("UseBundleAlias"));
+            InstallCameraPatches();
+            var lookup = new LookupPatch();
+            var factory = new FactoryPatch();
+            lookup.Enable();
+            factory.Enable();
+            if (!lookup.IsActive || !factory.IsActive)
+                throw new MissingMethodException("SPT could not activate both thumbnail hooks.");
+            PluginLog.LogInfo("Enabled ItemIconCreator.GetItemIcon and ItemViewFactory.LoadItemIcon for 48982.");
+            // Delegate callback in inventory views. Keep the camera and cache paths usable
+            // even if another UI mod replaces this optional layout callback.
+            try { new InventoryLayoutPatch().Enable(); }
+            catch (Exception error) { PluginLog.LogWarning("Inventory layout guard unavailable: " + error.Message); }
+            foreach (string id in new[] { CamoPluginId, TransmogPluginId, FultonPluginId })
+                if (IL2CPPChainloader.Instance.Plugins.ContainsKey(id))
+                    PluginLog.LogInfo("Detected " + id + ". Using the shared item sprite path.");
         }
 
-        private static IEnumerable<CodeInstruction> HandleOptionalPreviewPivot(IEnumerable<CodeInstruction> instructions)
+        private sealed class LookupPatch : ModulePatch
         {
-            var code = instructions.ToList();
-            var pivotIcon = AccessTools.DeclaredField(typeof(PreviewPivot), "Icon");
-            var overrideIcon = AccessTools.DeclaredField(typeof(PreviewPivot.IconSettings), "overrideIcon");
-            int replacements = 0;
-            for (int index = 1; index < code.Count; index++)
+            protected override MethodBase GetTargetMethod() =>
+                typeof(ItemIconCreator).GetMethod(nameof(ItemIconCreator.GetItemIcon));
+
+            [PatchPrefix]
+            private static bool Before(ItemIconCreator __instance, Item item, ref IntVec2 size,
+                bool forcedGeneration, ref ItemIcon __result)
             {
-                if (code[index].opcode == OpCodes.Ldfld && Equals(code[index].operand, overrideIcon) &&
-                    code[index - 1].opcode == OpCodes.Ldfld && Equals(code[index - 1].operand, pivotIcon))
-                {
-                    code[index - 1].opcode = OpCodes.Call;
-                    code[index - 1].operand = AccessTools.DeclaredMethod(typeof(Plugin), "GetModelOverride");
-                    code[index].opcode = OpCodes.Nop;
-                    code[index].operand = null;
-                    replacements++;
-                }
-            }
-            if (replacements != 2)
-            {
-                throw new InvalidOperationException("The item renderer override-sprite reads changed.");
-            }
-
-            var invoke = AccessTools.DeclaredMethod(typeof(IconCreatorBase<Item, ItemIcon>.SpriteFactory), "Invoke");
-            var capture = code.Single(instruction => instruction.Calls(invoke));
-            capture.opcode = OpCodes.Call;
-            capture.operand = AccessTools.DeclaredMethod(typeof(Plugin), "CaptureCatalogModel");
-            return code;
-        }
-
-        private static Sprite GetModelOverride(PreviewPivot pivot)
-        {
-            return pivot == null || pivot.Icon == null ? null : pivot.Icon.overrideIcon;
-        }
-
-        private static Task<Sprite> CaptureCatalogModel(IconCreatorBase<Item, ItemIcon>.SpriteFactory render,
-            GameObject model, PreviewPivot pivot)
-        {
-            if (RenderingCatalogProbe.Value != null)
-            {
-                var sprite = GetModelOverride(pivot);
-                if (sprite != null) { return Task.FromResult(sprite); }
-            }
-            return render(model, pivot);
-        }
-
-        private static void BeginBundleAlias(ItemIconCreator __instance, out ItemIconCreator __state)
-        {
-            __state = RenderBundleCreator.Value;
-            RenderBundleCreator.Value = __instance;
-        }
-
-        private static void EndBundleAlias(ItemIconCreator __state)
-        {
-            RenderBundleCreator.Value = __state;
-        }
-
-        private static void UseBundleAlias(ref ResourceKey __result)
-        {
-            var creator = RenderBundleCreator.Value;
-            var resource = __result;
-            if (creator == null || resource == null || string.IsNullOrEmpty(resource.path) ||
-                !resource.path.StartsWith("Items/", StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-            bool known;
-            string resolved = ResolveIconBundle(creator, resource.path, out known);
-            if (known && resolved != null && resolved != resource.path)
-            {
-                __result = new ResourceKey { path = resolved, rcid = resource.rcid };
-            }
-        }
-
-        private static void InstallOptionalPatches(Harmony harmony)
-        {
-            if (Chainloader.PluginInfos.ContainsKey(CamoPluginId))
-            {
-                var targets = new List<MethodInfo>();
+                if (!patchesReady || item == null || __result != null) return true;
                 try
                 {
-                    var type = AccessTools.TypeByName(
-                        "SevenBoldPencil.WeaponCamoAndStickers.Patch_ItemIconCreator_GetItemIcon");
-                    var lookup = RequireMethod(type, "GetItemIcon");
-                    var fill = RequireMethod(type, "FillIconWithNewSpriteAsync");
-                    var capture = RequireMethod(type, "CaptureSpriteOfModel");
-                    var render = RequireMethod(type, "method_3");
-                    targets.AddRange(new[] { lookup, fill, capture, render });
-
-                    harmony.Patch(lookup, transpiler: PatchMethod("UseRefreshLookup"));
-                    harmony.Patch(fill, prefix: PatchMethod("BeginCamoRender"),
-                        postfix: PatchMethod("TrackCamoRender"), finalizer: PatchMethod("EndRender"));
-                    harmony.Patch(capture, transpiler: PatchMethod("ScaleCamoCapture"));
-                    harmony.Patch(render, transpiler: PatchMethod("LimitCamoRenderTargets"));
-                    PluginLog.LogInfo("Sharper thumbnails enabled for the Weapon Camo and Stickers renderer.");
+                    var probe = activeCatalogProbe;
+                    if (probe != null && probe.Item.Pointer == item.Pointer)
+                    {
+                        var icon = new ItemIcon(IconsHash.GetItemHash(item), false);
+                        if (TryStartCatalogRender(__instance, icon, item, size, probe))
+                        {
+                            __result = icon;
+                            return false;
+                        }
+                    }
+                    if (activeCatalogProbe != null || scale == StockScale) return true;
+                    __result = RequestLiveIcon(__instance, item, size, forcedGeneration);
+                    return __result == null;
                 }
                 catch (Exception error)
                 {
-                    foreach (var target in targets)
-                    {
-                        harmony.Unpatch(target, HarmonyPatchType.All, Id);
-                    }
-                    PluginLog.LogWarning("Could not patch the Weapon Camo and Stickers renderer: " + error.Message);
+                    LogRenderError(error);
+                    return true;
                 }
             }
 
-            if (Chainloader.PluginInfos.ContainsKey(TransmogPluginId))
+            [PatchPostfix]
+            private static void After(ItemIconCreator __instance, Item item, ref IntVec2 size, ItemIcon __result)
             {
-                MethodInfo render = null;
+                if (!patchesReady || item == null || __result == null || activeCatalogProbe != null) return;
                 try
                 {
-                    render = RequireMethod(AccessTools.TypeByName("Transmogged.Icons"), "Render");
-                    harmony.Patch(render, transpiler: PatchMethod("UseRefreshLookup"));
+                    if (!Tracked.ContainsKey(__result.Pointer) && __result.Sprite != null &&
+                        !__instance._memoryCacheIndex.ContainsKey(__result.Hash))
+                        TrackIcon(null, item, size, __result, true);
+                    else TrackIcon(__instance, item, size, __result, false);
+                }
+                catch (Exception error) { LogRenderError(error); }
+            }
+        }
+
+        // Only repair an image if the client used the enhanced pixel count as the
+        // UI size. Leave already-correct, custom-scaled and stretched views untouched.
+        internal static bool NeedsSizeRepair(IntVec2 original, IntVec2 pixels, int tenths,
+            float imageWidth, float imageHeight, float slotWidth, float slotHeight)
+        {
+            if (GetSpriteScale(pixels.X, pixels.Y, original, tenths) <= StockScale) return false;
+            if (Math.Abs(imageWidth - pixels.X) > 1f || Math.Abs(imageHeight - pixels.Y) > 1f) return false;
+            return (Math.Abs(slotWidth - original.X) <= 2f && Math.Abs(slotHeight - original.Y) <= 2f) ||
+                   (Math.Abs(slotHeight - original.X) <= 2f && Math.Abs(slotWidth - original.Y) <= 2f);
+        }
+
+        private sealed class InventoryLayoutPatch : ModulePatch
+        {
+            protected override MethodBase GetTargetMethod() =>
+                typeof(ItemView).GetMethod(nameof(ItemView.IconChangedHandler));
+
+            [PatchPostfix]
+            private static void After(ItemView __instance)
+            {
+                if (!patchesReady || scale == StockScale || __instance == null) return;
+                try
+                {
+                    var icon = __instance._itemIcon;
+                    if (icon == null || !Tracked.TryGetValue(icon.Pointer, out var request) ||
+                        request.External || request.Display == null) return;
+                    var image = __instance.MainImage;
+                    var slot = __instance.RectTransform;
+                    if (image == null || slot == null || image.sprite != request.Display) return;
+                    var rect = image.rectTransform;
+                    if (rect == null || rect == slot) return;
+                    var local = rect.localScale;
+                    if (Math.Abs(Math.Abs(local.x) - 1f) > 0.01f || Math.Abs(Math.Abs(local.y) - 1f) > 0.01f) return;
+                    var bounds = rect.rect;
+                    var parent = slot.rect;
+                    var packed = request.Display.rect;
+                    var pixels = new IntVec2 { X = (int)packed.width, Y = (int)packed.height };
+                    if (!NeedsSizeRepair(request.Size, pixels, scale, bounds.width, bounds.height,
+                        parent.width, parent.height)) return;
+                    rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, request.Size.X);
+                    rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, request.Size.Y);
+                    if (LoggedSources.Add("layout-repair"))
+                        PluginLog.LogInfo($"Adjusted item image from {pixels.X}x{pixels.Y} to {request.Size.X}x{request.Size.Y} UI units.");
                 }
                 catch (Exception error)
                 {
-                    if (render != null)
-                    {
-                        harmony.Unpatch(render, HarmonyPatchType.All, Id);
-                    }
-                    PluginLog.LogWarning("Could not enable live refresh for transMOGGED thumbnails: " + error.Message);
+                    if (LoggedSources.Add("layout-error")) LogRenderError(error);
                 }
             }
+        }
 
-            if (Chainloader.PluginInfos.ContainsKey(FultonPluginId))
+        private sealed class FactoryPatch : ModulePatch
+        {
+            protected override MethodBase GetTargetMethod() =>
+                typeof(ItemViewFactory).GetMethod(nameof(ItemViewFactory.LoadItemIcon));
+
+            [PatchPostfix]
+            private static void After(Item item, int scaleFactor, ItemIcon __result)
             {
-                MethodInfo getSprite = null;
+                if (!patchesReady || item == null || __result == null || activeCatalogProbe != null) return;
                 try
                 {
-                    getSprite = RequireMethod(AccessTools.TypeByName("SamSWAT.FireSupport.ArysReloaded.Unity.FultonKitIcon"), "Get");
-                    harmony.Patch(getSprite, prefix: PatchMethod("ScaleFultonSource"), postfix: PatchMethod("PreserveFultonLayout"));
-                    PluginLog.LogInfo("Fulton kit thumbnails use the original high-resolution source.");
+                    if (!Tracked.TryGetValue(__result.Pointer, out var request) || request.External)
+                        TrackIcon(null, item, scaleFactor * ItemViewFactory.GetCellPixelSize(item.CalculateCellSize()), __result, true);
                 }
-                catch (Exception error)
-                {
-                    if (getSprite != null)
-                    {
-                        harmony.Unpatch(getSprite, HarmonyPatchType.All, Id);
-                    }
-                    PluginLog.LogWarning("The Fulton source hook is unavailable. The generic item sprite path still applies. " + error.Message);
-                }
+                catch (Exception error) { LogRenderError(error); }
             }
-        }
-
-        private static MethodInfo RequireMethod(Type type, string name)
-        {
-            var method = type == null ? null : AccessTools.DeclaredMethod(type, name);
-            if (method == null)
-            {
-                throw new MissingMethodException(name);
-            }
-            return method;
-        }
-
-        private static IEnumerable<CodeInstruction> ScaleCamoCapture(IEnumerable<CodeInstruction> instructions, ILGenerator generator)
-        {
-            var code = instructions.ToList();
-            var renderCall = code.Single(instruction => instruction.opcode == OpCodes.Call &&
-                ((MethodInfo)instruction.operand).Name == "method_3");
-            ScaleCaptureCalls(code, generator, renderCall, FindIconCall(code, "CreateSprite"));
-            return code;
-        }
-
-        private static IEnumerable<CodeInstruction> LimitCamoRenderTargets(IEnumerable<CodeInstruction> instructions)
-        {
-            return LimitTargetAllocations(instructions, OpCodes.Ldarg_2);
-        }
-
-        private static bool BeginCamoRender(ItemIconCreator __0, ItemIcon icon, Item item, IntVec2 size,
-            ref bool saveToFile, ref Task __result, out int __state)
-        {
-            __state = RenderScale.Value;
-            return BeginItemRender(__0, icon, item, size, ref saveToFile, ref __result);
-        }
-
-        private static void ScaleFultonSource(ref int __0, ref int __1, out IntVec2 __state)
-        {
-            __state = new IntVec2(__0, __1);
-            int tenths = SelectedRenderScale();
-            if (tenths > StockScale)
-            {
-                var size = ChooseRenderSize(__state, tenths, maximumTextureSize);
-                __0 = size.X;
-                __1 = size.Y;
-            }
-        }
-
-        private static void PreserveFultonLayout(ref Sprite __result, IntVec2 __state)
-        {
-            if (__result == null || __state.X <= 0 || __state.Y <= 0 ||
-                (__result.rect.width == __state.X && __result.rect.height == __state.Y))
-            {
-                return;
-            }
-
-            var variants = FultonSprites.GetValue(__result, key => new Dictionary<IntVec2, Sprite>());
-            Sprite sprite;
-            if (!variants.TryGetValue(__state, out sprite) || sprite == null)
-            {
-                var rect = __result.rect;
-                try
-                {
-                    var pivot = new Vector2(__result.pivot.x / rect.width, __result.pivot.y / rect.height);
-                    sprite = Sprite.Create(__result.texture, rect, pivot, __result.pixelsPerUnit * rect.width / __state.X,
-                        0, SpriteMeshType.FullRect);
-                    if (sprite == null)
-                    {
-                        return;
-                    }
-                    sprite.name = __result.name;
-                    MarkScaledSprite(sprite, false);
-                    variants[__state] = sprite;
-                }
-                catch (Exception error)
-                {
-                    PluginLog.LogDebug("Could not adjust the Fulton icon size: " + error.Message);
-                    return;
-                }
-            }
-            __result = sprite;
         }
     }
 }
