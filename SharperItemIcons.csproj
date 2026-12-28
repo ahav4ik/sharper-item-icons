@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Codex.SharperItemIcons</AssemblyName>
+    <Version>4.0.6</Version>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <Authors>ahav4ik</Authors>
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreSources>$(MSBuildProjectDirectory)</RestoreSources>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Bep>$(GameDir)\BepInEx</Bep>
+    <PathMap>$(MSBuildProjectDirectory)=/_/SharperItemIcons</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src\*.cs" />
+    <Reference Include="$(Bep)\interop\*.dll" Exclude="$(Bep)\interop\__Generated.dll" Private="false" />
+    <Reference Include="$(Bep)\core\BepInEx.*.dll;$(Bep)\core\Il2CppInterop.Runtime.dll;$(Bep)\core\Il2CppInterop.Common.dll;$(Bep)\core\0Harmony.dll;$(Bep)\core\SemanticVersioning.dll" Private="false" />
+    <Reference Include="$(Bep)\plugins\sptushonka\SPTushonka.*.dll" Private="false" />
+    <Analyzer Include="$(SPTAnalyzer)" Condition="'$(SPTAnalyzer)' != ''" />
+  </ItemGroup>
+</Project>
+

@@ -1,36 +1,30 @@
-[CmdletBinding()]
-param()
-
+param([string]$Destination = (Join-Path $PSScriptRoot 'artifacts/release'))
 $ErrorActionPreference = 'Stop'
-$binary = Join-Path $PSScriptRoot 'artifacts\bin\Codex.SharperItemIcons.dll'
-if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Run build.ps1 before packaging.' }
-
-$assemblyVersion = [Reflection.AssemblyName]::GetAssemblyName($binary).Version
-$version = '{0}.{1}.{2}' -f $assemblyVersion.Major, $assemblyVersion.Minor, $assemblyVersion.Build
-$mainSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src\SharperItemIcons.cs'))
-if (!$mainSource.Contains('"' + $version + '"')) { throw 'The compiled version and source version differ.' }
-
-$directory = Join-Path $PSScriptRoot 'artifacts\release'
-$null = New-Item -ItemType Directory -Path $directory -Force
-$output = Join-Path $directory ('SharperItemIcons-' + $version + '.zip')
-$staged = Join-Path $directory ('.SharperItemIcons-' + [Guid]::NewGuid() + '.zip')
-$items = [ordered]@{
-    'BepInEx/plugins/Codex.SharperItemIcons.dll' = $binary
-    'README.md' = Join-Path $PSScriptRoot 'README.md'
-    'CHANGELOG.md' = Join-Path $PSScriptRoot 'CHANGELOG.md'
-    'LICENSE' = Join-Path $PSScriptRoot 'LICENSE'
-}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-try {
-    $archive = [IO.Compression.ZipFile]::Open($staged, [IO.Compression.ZipArchiveMode]::Create)
-    try {
-        foreach ($item in $items.GetEnumerator()) {
-            $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $item.Value, $item.Key,
-                [IO.Compression.CompressionLevel]::Optimal)
-        }
-    } finally { $archive.Dispose() }
-    [IO.File]::Copy($staged, $output, $true)
-} finally {
-    if (Test-Path -LiteralPath $staged -PathType Leaf) { Remove-Item -LiteralPath $staged }
+$dll = Join-Path $PSScriptRoot 'bin/Release/net10.0/Codex.SharperItemIcons.dll'
+$version = [System.Reflection.AssemblyName]::GetAssemblyName($dll).Version.ToString(3)
+if ($version -ne '4.0.6') { throw 'Build version 4.0.6 first.' }
+[void][IO.Directory]::CreateDirectory($Destination)
+$archive = Join-Path $Destination "SharperItemIcons-$version.zip"
+$files = [ordered]@{
+    'BepInEx/plugins/Codex.SharperItemIcons.dll' = $dll
+    'BepInEx/plugins/SharperItemIcons/LICENSE.txt' = Join-Path $PSScriptRoot 'LICENSE'
+    'BepInEx/plugins/SharperItemIcons/README.md' = Join-Path $PSScriptRoot 'README-package.md'
 }
-Get-Item -LiteralPath $output
+$buffer = [IO.MemoryStream]::new()
+try {
+    $zip = [IO.Compression.ZipArchive]::new($buffer,[IO.Compression.ZipArchiveMode]::Create,$true)
+    try {
+        foreach ($pair in $files.GetEnumerator()) {
+            $entry = $zip.CreateEntry($pair.Key,[IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = [DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
+            $stream = $entry.Open()
+            try {
+                $bytes = [IO.File]::ReadAllBytes($pair.Value)
+                $stream.Write($bytes,0,$bytes.Length)
+            } finally { $stream.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+    [IO.File]::WriteAllBytes($archive,$buffer.ToArray())
+} finally { $buffer.Dispose() }
+Get-FileHash -LiteralPath $archive -Algorithm SHA256 | Format-List Path,Hash

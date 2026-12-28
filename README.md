@@ -1,68 +1,63 @@
 # Sharper Item Icons
 
-Adjustable item-thumbnail resolution for SPT 4.1.6.
+Render inventory, trader and flea market item thumbnails at up to **2.0×** their original resolution. The game camera keeps the same framing and the item occupies the same slots. There is no sharpening or contrast filter.
 
-Author: ahav4ik
+| Your SPT version | Download | Client build |
+| --- | --- | --- |
+| **5.0.1** | [Sharper Item Icons 4.0.6](https://github.com/ahav4ik/sharper-item-icons/releases/tag/v4.0.6) | 48982 |
+| 4.1.6 | [Sharper Item Icons 3.0.0](https://github.com/ahav4ik/sharper-item-icons/releases/tag/v3.0.0) | 40743 |
 
-Version: 3.0.0
+## Install and try it
 
-Plugin GUID: `local.codex.spt.sharperitemicons`
+1. Close the game. Download **SharperItemIcons-4.0.6.zip** from the release assets.
+2. Extract it into the folder containing `EscapeFromTarkov.exe`. Replace `BepInEx/plugins/Codex.SharperItemIcons.dll` if prompted. Keep a single copy.
+3. Start SPT and wait for the main menu. Open **F12 → ahav4ik-SharperItemIcons → Inventory**. If you changed the Configuration Manager shortcut, use that key.
+4. Run **Check**. Choose a resolution, for example **1.9×**, and click **Apply now**. Open your stash to compare. To restore the original resolution, apply **1.0 (Off)**.
 
-## Install
+**You can start playing after Apply now.** The optional **Update** button prepares thousands of thumbnails on disk and can take a long time. It does not increase image quality.
 
-1. Close SPT.
-2. Extract the ZIP into the folder containing `EscapeFromTarkov.exe`. Replace `BepInEx/plugins/Codex.SharperItemIcons.dll` if it already exists.
-3. Start SPT and reach the main menu. Open **F12 → ahav4ik-SharperItemIcons → Inventory**.
-4. Run **Check** once for the current mod set. Choose a resolution and click **Apply now**. Use **Update** when you want to prepare thumbnails on disk.
+## Classic or Extra?
 
-The existing configuration and saved cache can be used after upgrading. Run **Check** once after installing 3.0.0 to replace an older catalog. The plugin targets EFT build 40743 and verifies the client assembly ID before applying its patches.
+**Classic (3.0)** renders at the selected resolution. **Extra** is enabled by default. When the texture budget allows, it captures a larger intermediate image and averages samples down to the same output size. This can smooth jagged edges at the cost of more work during generation. Switching modes takes effect immediately.
 
-## Changes from 2.1.2
+Ready-made 2D sprites and packed atlases are resampled from the supplied image. This cannot restore detail missing from the source. The plugin only changes item thumbnails.
 
-Version 3.0.0 focuses on item thumbnails. The HUD, bottom-bar, hideout-marker and main-menu-hover settings from 2.1.2 have been removed. Apply now and optional catalog preparation replace the previous live-update setting. The plugin GUID and DLL filename stay the same.
+## Cache and catalog
 
-## Check, apply and prepare
+- **Check** scans loaded templates, presets and saved builds. Repeat it after changing item mods or migrating from 3.0.0. A missing item resource can be reported while other items remain usable.
+- **Apply now** saves the selected resolution and refreshes visible items first. Other icons are generated as needed. Choose from 1.0× to 2.0× in 0.1× steps.
+- **Session cache** reuses finished icons when you return to a trader or your stash. The oldest inactive images can be evicted when memory is tight. Changes to scale, sampling, item appearance or game session may require new images. Raid and menu icons are tracked separately.
+- **Update** prepares a full disk cache for future launches. Stay in the main menu. **Update changes** reuses compatible thumbnails at the saved scale. **Cancel** stops preparation before publication and retains the last completed set.
 
-| Control | What it does |
-| --- | --- |
-| **Check** | Read the loaded item templates, presets and saved weapon builds. Verify the model references against the client bundle manifest and save a catalog independent of the resolution. This pass reads metadata and creates zero PNGs. |
-| **Resolution** | Select 1.0x (Off) or 1.1x through 2.0x. F12 shows the selection, the resolution in use and the scale saved on disk. |
-| **Apply now** | Switch to the selected scale immediately. Visible thumbnails refresh first and other thumbnails load as you encounter them. Matching prepared files are reused. The resolution in use is saved for the next launch. |
-| **Update** | Prepare the checked catalog on disk at the selected scale. The resolution in use is set separately with Apply now. |
-| **Update changes** | At the last saved cache scale, reuse valid thumbnails and regenerate new, changed or missing ones. Available with a compatible saved cache. |
-| **Cancel** | Stop the current operation and keep the last completed Check or saved cache. |
+At 2.0× the output can contain four times as many pixels. Large textures are capped. For diagnostics see `BepInEx/LogOutput.log` and the reports in `BepInEx/config/SharperItemIcons`.
 
-Update compares the checked catalog with the loaded templates, presets and registered bundles. If the catalog changed, F12 asks for a new Check and reports how many entries were added, changed or removed. Changing the resolution uses the same Check. While an operation runs, the resolution and catalog controls are locked. Cancel stays available until the operation starts publishing its results.
+## Compatibility
 
-The F12 panel reports processed, successful, skipped, failed and remaining entries. Update also shows how many thumbnails were prepared, reused and saved. See `check-report.json` and `update-report.json` under `BepInEx/config/SharperItemIcons` for item names, IDs and reasons. The last complete Check is stored in `checked-catalog.json`.
-
-## Rendering and cache
-
-The catalog covers concrete templates from the game and server mods, including items used in the inventory, trader and flea market views, predefined presets and saved weapon builds. Other equipment combinations use the active scale when gameplay requests their thumbnails. Update omits known service templates without inventory icons. It asks the normal icon provider about other templates, including mod items that supply a sprite independently of their model.
-
-Update prepares a new cache under `BepInEx/cache/SharperItemIcons`. It verifies the staged PNGs and index before publishing the new cache and removing the previous plugin-owned generation. If encoding, disk writes or verification fail, the last saved set stays available. Individual item failures are listed in the report. Applying Off restores the stock resolution and retains the saved set for reuse.
-
-Normal 3D thumbnails render through the game camera. Item views can reuse prepared 2D thumbnails when the supplied sprite matches the saved image source. Packed sprites retain their original padding, orientation and layout. Tactical Services Control Fulton still uses its high-resolution PNG directly. The number of loaded items and the chosen scale affect Update duration.
+The author tested Check, applying resolutions and both sampling modes on SPT 5.0.1, client 48982. One deprecated container lacked a bundle during the catalog check. Full disk preparation, Fika and third-party custom renderers have not been verified on this release. The plugin uses SPT's bundled BepInEx 6 and Configuration Manager. No server mod is required.
 
 ## Uninstall
 
-Close the game and remove `BepInEx/plugins/Codex.SharperItemIcons.dll`. To remove the plugin settings, reports and thumbnail cache, you can also remove the following.
+Close the game and remove `BepInEx/plugins/Codex.SharperItemIcons.dll`. To remove saved settings, reports, documentation and prepared images, also remove these plugin-specific paths.
 
 - `BepInEx/config/local.codex.spt.sharperitemicons.cfg`
 - `BepInEx/config/SharperItemIcons`
+- `BepInEx/plugins/SharperItemIcons`
 - `BepInEx/cache/SharperItemIcons`
 
 ## Build from source
 
-Build using Windows with .NET Framework 4.8 and a local SPT 4.1.6 installation.
+Use Windows, .NET SDK 10, PowerShell 7 and a local SPT 5.0.1 installation. Start the client once to generate its interop assemblies.
 
 ```powershell
-.\build.ps1 -GamePath 'D:\Games\SPT'
+.\build.ps1 -GamePath 'D:\Games\SPT5'
+.\verify-catalog.ps1 -GamePath 'D:\Games\SPT5'
 .\package.ps1
 ```
 
-The DLL is written to `artifacts/bin/`. The installable ZIP is written to `artifacts/release/`.
+The build outputs `bin/Release/net10.0/Codex.SharperItemIcons.dll` and `artifacts/release/SharperItemIcons-4.0.6.zip`. The packaged guide is preserved in `README-package.md` from the tested build. Game libraries are not redistributed.
 
-Offline verification uses the Mono runtime and game assemblies from SPT 4.1.6. Catalog checks have also been exercised in the author's modded installation. Full rendering, cache preparation and installation on a clean SPT copy still need live-client validation before a public release. Fika compatibility has not been verified.
+**Plugin GUID** `local.codex.spt.sharperitemicons`
 
-Development used OpenAI Codex for substantial code generation and release documentation. Created by ahav4ik with OpenAI Codex assistance.
+**Author** ahav4ik · [MIT license](LICENSE) · [Changelog](CHANGELOG.md)
+
+Developed with OpenAI Codex assistance, including substantial AI-generated code and documentation. The two comparison images in this repository are AI-generated concept illustrations. They do not show measured results from this release.

@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.0.6
+
+- Port the client plugin to SPT 5.0.1, build 48982, with BepInEx 6 IL2CPP and .NET 10.
+- Add Classic and Extra sampling for 3D thumbnails. Preserve inventory slot dimensions.
+- Reuse finished icons across menu changes with a memory budget and separate menu and raid entries.
+- Keep Check, Apply now, optional disk preparation, incremental updates and cancellation. Run a fresh Check when upgrading.
+- Use the shared item icon path for 2D sprites and packed atlases. Dedicated Mono integrations from 3.0.0 do not carry over.
+
 ## 3.0.0
 
 - Public release candidate based on the local 2.5.0 build. Increase the major version because interface-icon features from public 2.1.2 have been removed.
